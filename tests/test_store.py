@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timezone
+
+import pytest
+
+from ichnos.schema.event import Event
+from ichnos.store import SQLiteStore
+
+
+def _ts(
+    year: int, month: int, day: int, hour: int = 0, minute: int = 0, micro: int = 0
+) -> datetime:
+    return datetime(year, month, day, hour, minute, 0, micro, tzinfo=timezone.utc)
+
+
+def _minimal(event_id: str, ts: datetime, **kwargs: object) -> Event:
+    base = dict(
+        event_id=event_id,
+        timestamp=ts,
+        host="host1",
+        source="sysmon",
+        source_event_id=1,
+        category="process_create",
+    )
+    base.update(kwargs)
+    return Event(**base)  # type: ignore[arg-type]
+
+
+def test_round_trip_all_fields() -> None:
+    ts = _ts(2026, 10, 19, 12, 16, 934974)
+    event = Event(
+        event_id="full",
+        timestamp=ts,
+        host="PC1",
+        source="sysmon",
+        source_event_id=99,
+        category="network",
+        process_guid="{guid}",
+        pid=4242,
+        image="C:\\Windows\\System32\\cmd.exe",
+        command_line="cmd.exe /c whoami",
+        user="CORP\\alice",
+        parent_guid="{parent}",
+        parent_image="explorer.exe",
+        file_hash="deadbeef",
+        details={"dest_ip": "10.0.0.1", "port": 443},
+        raw="<Event><Data/></Event>",
+    )
+    with SQLiteStore() as store:
+        store.add(event)
+        assert store.get("full") == event
+
+
+def test_optional_fields_and_details_round_trip() -> None:
+    ts = _ts(2026, 1, 1, micro=1)
+    event = _minimal(
+        "sparse",
+        ts,
+        details={"nested": {"a": 1}, "tags": ["x", "y"]},
+        raw="payload",
+    )
+    with SQLiteStore() as store:
+        store.add(event)
+        got = store.get("sparse")
+    assert got == event
+    assert got is not None
+    assert got.process_guid is None
+    assert got.pid is None
+    assert got.details == {"nested": {"a": 1}, "tags": ["x", "y"]}
+
+
+def test_events_in_window_order_bounds_and_category() -> None:
+    t0 = _ts(2026, 6, 1, 10, 0, 0)
+    t1 = _ts(2026, 6, 1, 11, 0, 100)
+    t2 = _ts(2026, 6, 1, 12, 0, 200)
+    e0 = _minimal("a", t0, category="process_create")
+    e1 = _minimal("b", t1, category="network")
+    e2 = _minimal("c", t2, category="process_create")
+    with SQLiteStore() as store:
+        store.add_many([e2, e0, e1])
+        all_in = store.events_in_window(t0, t2)
+        assert [e.event_id for e in all_in] == ["a", "b"]
+        proc_only = store.events_in_window(t0, t2, category="process_create")
+        assert [e.event_id for e in proc_only] == ["a"]
+        assert store.events_in_window(t1, t2) == [e1]
+
+
+def test_duplicate_event_id_raises_integrity_error() -> None:
+    ts = _ts(2026, 3, 1)
+    e1 = _minimal("dup", ts)
+    e2 = _minimal("dup", ts, source_event_id=2)
+    with SQLiteStore() as store:
+        store.add(e1)
+        with pytest.raises(sqlite3.IntegrityError):
+            store.add(e2)
+
+
+def test_command_line_sql_injection_payload_unchanged() -> None:
+    payload = "'); DROP TABLE events;--"
+    ts = _ts(2026, 7, 4)
+    evil = _minimal("evil", ts, command_line=payload)
+    safe = _minimal("safe", _ts(2026, 7, 4, micro=1))
+    with SQLiteStore() as store:
+        store.add(evil)
+        got = store.get("evil")
+        assert got is not None
+        assert got.command_line == payload
+        store.add(safe)
+        assert store.get("safe") == safe
+
+
+def test_events_in_window_rejects_naive_datetime() -> None:
+    start = datetime(2026, 1, 1, 12, 0, 0)
+    end = _ts(2026, 1, 2)
+    with SQLiteStore() as store:
+        with pytest.raises(ValueError):
+            store.events_in_window(start, end)

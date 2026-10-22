@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+from datetime import timezone
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from ichnos.collectors.sysmon import parse_sysmon_xml, read_sysmon_events
+
+_NS = 'xmlns="http://schemas.microsoft.com/win/2004/08/events/event"'
+
+
+def _wrap(event_id: int, record_id: int, body: str) -> str:
+    return f"""<Event {_NS}>
+  <System>
+    <EventID>{event_id}</EventID>
+    <Computer>HOST1</Computer>
+    <EventRecordID>{record_id}</EventRecordID>
+  </System>
+  <EventData>
+{body}
+  </EventData>
+</Event>"""
+
+
+def _data(name: str, value: str) -> str:
+    return f'    <Data Name="{name}">{value}</Data>'
+
+
+def test_event1_process_create_full_mapping() -> None:
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 20:42:04.921"),
+            _data("ProcessGuid", "{p}"),
+            _data("ProcessId", "4242"),
+            _data("Image", r"C:\cmd.exe"),
+            _data("CommandLine", "cmd /c dir"),
+            _data("User", r"CORP\alice"),
+            _data("ParentProcessGuid", "{parent}"),
+            _data("ParentImage", "explorer.exe"),
+            _data(
+                "Hashes",
+                "MD5=md5val,SHA256=sha256val,IMPHASH=impval",
+            ),
+            _data("ParentCommandLine", "explorer"),
+            _data("CurrentDirectory", "C:\\"),
+            _data("IntegrityLevel", "Medium"),
+            _data("LogonId", "0x3e7"),
+            _data("OriginalFileName", "Cmd.Exe"),
+        ]
+    )
+    xml = _wrap(1, 1001, body)
+    ev = parse_sysmon_xml(xml)
+    assert ev is not None
+    assert ev.event_id == "sysmon:HOST1:1001"
+    assert ev.category == "process_create"
+    assert ev.source == "sysmon"
+    assert ev.source_event_id == 1
+    assert ev.host == "HOST1"
+    assert ev.process_guid == "{p}"
+    assert ev.pid == 4242
+    assert ev.image == r"C:\cmd.exe"
+    assert ev.command_line == "cmd /c dir"
+    assert ev.user == r"CORP\alice"
+    assert ev.parent_guid == "{parent}"
+    assert ev.parent_image == "explorer.exe"
+    assert ev.file_hash == "sha256val"
+    assert ev.details["MD5"] == "md5val"
+    assert ev.details["IMPHASH"] == "impval"
+    assert ev.details["ParentCommandLine"] == "explorer"
+    assert ev.details["CurrentDirectory"] == "C:\\"
+    assert ev.details["IntegrityLevel"] == "Medium"
+    assert "Hashes" not in ev.details
+    assert ev.raw == xml
+
+
+@pytest.mark.parametrize(
+    ("event_id", "category", "extra", "expected_details"),
+    [
+        (
+            3,
+            "network_connect",
+            [
+                _data("DestinationIp", "10.0.0.5"),
+                _data("DestinationPort", "443"),
+                _data("DestinationHostname", "example.com"),
+                _data("Protocol", "tcp"),
+            ],
+            {
+                "DestinationIp": "10.0.0.5",
+                "DestinationPort": "443",
+                "DestinationHostname": "example.com",
+                "Protocol": "tcp",
+            },
+        ),
+        (
+            11,
+            "file_create",
+            [_data("TargetFilename", r"C:\temp\evil.exe")],
+            {"TargetFilename": r"C:\temp\evil.exe"},
+        ),
+        (
+            22,
+            "dns_query",
+            [
+                _data("QueryName", "bad.example"),
+                _data("QueryResults", "1.2.3.4"),
+            ],
+            {"QueryName": "bad.example", "QueryResults": "1.2.3.4"},
+        ),
+    ],
+)
+def test_events_3_11_22(
+    event_id: int,
+    category: str,
+    extra: list[str],
+    expected_details: dict[str, str],
+) -> None:
+    common = [
+        _data("UtcTime", "2026-10-22 21:00:00.000"),
+        _data("ProcessGuid", "{g}"),
+        _data("ProcessId", "99"),
+        _data("Image", "proc.exe"),
+        _data("User", r"CORP\bob"),
+    ]
+    xml = _wrap(event_id, 2000 + event_id, "\n".join(common + extra))
+    ev = parse_sysmon_xml(xml)
+    assert ev is not None
+    assert ev.category == category
+    assert ev.process_guid == "{g}"
+    assert ev.pid == 99
+    assert ev.image == "proc.exe"
+    assert ev.user == r"CORP\bob"
+    assert ev.command_line is None
+    for key, val in expected_details.items():
+        assert ev.details[key] == val
+
+
+def test_unsupported_event_id_returns_none() -> None:
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 20:42:04.921"),
+            _data("ProcessGuid", "{p}"),
+        ]
+    )
+    assert parse_sysmon_xml(_wrap(5, 1, body)) is None
+
+
+def test_malformed_xml_and_missing_utctime_raise() -> None:
+    with pytest.raises(ValueError, match="malformed"):
+        parse_sysmon_xml("<Event><broken")
+    body = _data("ProcessGuid", "{p}")
+    with pytest.raises(ValueError, match="UtcTime"):
+        parse_sysmon_xml(_wrap(1, 1, body))
+
+
+def test_event_id_is_deterministic() -> None:
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 20:42:04.921"),
+            _data("ProcessGuid", "{p}"),
+        ]
+    )
+    xml = _wrap(1, 555, body)
+    a = parse_sysmon_xml(xml)
+    b = parse_sysmon_xml(xml)
+    assert a is not None and b is not None
+    assert a.event_id == b.event_id == "sysmon:HOST1:555"
+
+
+def test_timestamp_utc_aware_with_milliseconds() -> None:
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 20:42:04.921"),
+            _data("ProcessGuid", "{p}"),
+        ]
+    )
+    ev = parse_sysmon_xml(_wrap(1, 1, body))
+    assert ev is not None
+    assert ev.timestamp.tzinfo == timezone.utc
+    assert ev.timestamp.microsecond == 921000
+
+
+def test_command_line_preserves_non_ascii() -> None:
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 20:42:04.921"),
+            _data("ProcessGuid", "{p}"),
+            _data("CommandLine", "echo café ñ"),
+        ]
+    )
+    ev = parse_sysmon_xml(_wrap(1, 1, body))
+    assert ev is not None
+    assert ev.command_line == "echo café ñ"
+
+
+def test_read_sysmon_events_read_result_and_subprocess_encoding() -> None:
+    ok_body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 20:42:04.921"),
+            _data("ProcessGuid", "{p}"),
+        ]
+    )
+    good = _wrap(1, 1, ok_body)
+    unsupported = _wrap(5, 2, _data("UtcTime", "2026-10-22 20:42:04.921"))
+    stdout = good + unsupported + "<Event><broken"
+    with patch("ichnos.collectors.sysmon.subprocess.run") as run:
+        run.return_value = MagicMock(returncode=0, stdout=stdout, stderr="")
+        result = read_sysmon_events(3, encoding="utf-8")
+    assert len(result.events) == 1
+    assert result.events[0].event_id == "sysmon:HOST1:1"
+    assert result.unsupported == 1
+    assert len(result.malformed) == 1
+    assert "malformed" in result.malformed[0].lower()
+    run.assert_called_once()
+    assert run.call_args.kwargs["encoding"] == "utf-8"
+    assert run.call_args.kwargs["errors"] == "replace"
+    assert run.call_args.kwargs["timeout"] == 30

@@ -1,0 +1,187 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timedelta, timezone
+
+from ichnos.schema.event import Event
+
+# Single canonical UTC wire format: lexicographic order == time order.
+_TS_FMT = "%Y-%m-%dT%H:%M:%S.%fZ"
+
+def _serialize_ts(dt: datetime) -> str:
+    return dt.strftime(_TS_FMT)
+
+def _parse_ts(text: str) -> datetime:
+    return datetime.strptime(text, _TS_FMT).replace(tzinfo=timezone.utc)
+
+def _require_utc_window(dt: datetime) -> None:
+    if dt.tzinfo is None or dt.utcoffset() != timedelta(0):
+        raise ValueError("window bounds must be UTC timezone-aware datetimes")
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+    event_id TEXT PRIMARY KEY,
+    timestamp TEXT NOT NULL,
+    host TEXT NOT NULL,
+    source TEXT NOT NULL,
+    category TEXT NOT NULL,
+    source_event_id INTEGER NOT NULL,
+    process_guid TEXT,
+    image TEXT,
+    command_line TEXT,
+    user TEXT,
+    parent_guid TEXT,
+    parent_image TEXT,
+    file_hash TEXT,
+    pid INTEGER,
+    details TEXT NOT NULL,
+    raw TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
+CREATE INDEX IF NOT EXISTS idx_events_process_guid ON events(process_guid);
+CREATE INDEX IF NOT EXISTS idx_events_parent_guid ON events(parent_guid);
+CREATE INDEX IF NOT EXISTS idx_events_category ON events(category);
+"""
+
+_INSERT = (
+    "INSERT INTO events (event_id, timestamp, host, source, category,"
+    " source_event_id, process_guid, image, command_line, user, parent_guid,"
+    " parent_image, file_hash, pid, details, raw)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_INSERT_OR_IGNORE = (
+    "INSERT OR IGNORE INTO events (event_id, timestamp, host, source, category,"
+    " source_event_id, process_guid, image, command_line, user, parent_guid,"
+    " parent_image, file_hash, pid, details, raw)"
+    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_COLS = (
+    "event_id, timestamp, host, source, category, source_event_id,"
+    " process_guid, image, command_line, user, parent_guid, parent_image,"
+    " file_hash, pid, details, raw"
+)
+_SELECT = "SELECT " + _COLS + " FROM events"
+
+class SQLiteStore:
+    def __init__(self, path: str = ":memory:") -> None:
+        self._conn = sqlite3.connect(path)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(_SCHEMA)
+
+    def __enter__(self) -> SQLiteStore:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    def add(self, event: Event) -> None:
+        self._conn.execute(_INSERT, self._event_to_row(event))
+        self._conn.commit()
+
+    def add_many(self, events: list[Event]) -> None:
+        rows = [self._event_to_row(e) for e in events]
+        with self._conn:
+            self._conn.executemany(_INSERT, rows)
+
+    def add_new(self, events: list[Event]) -> tuple[int, int]:
+        """Bulk insert with duplicate suppression.
+
+        We intentionally keep strict inserts for `add()` and `add_many()` as-is.
+        This helper is for ingest paths where repeated event IDs are expected and
+        should be treated as a normal "duplicate"
+
+        Returns the number of rows inserted and the number of duplicates ignored.
+        """
+        rows = [self._event_to_row(e) for e in events]
+        with self._conn:
+            cursor = self._conn.executemany(_INSERT_OR_IGNORE, rows)
+            count = cursor.rowcount
+        return count, len(rows) - count
+
+    def get(self, event_id: str) -> Event | None:
+        row = self._conn.execute(
+            _SELECT + " WHERE event_id = ?", (event_id,)
+        ).fetchone()
+        return self._row_to_event(row) if row else None
+
+    def events_in_window(
+        self,
+        start: datetime,
+        end: datetime,
+        category: str | None = None,
+    ) -> list[Event]:
+        _require_utc_window(start)
+        _require_utc_window(end)
+        start_t, end_t = _serialize_ts(start), _serialize_ts(end)
+        where = " WHERE timestamp >= ? AND timestamp < ?"
+        params: tuple[object, ...] = (start_t, end_t)
+        if category is not None:
+            where += " AND category = ?"
+            params = (start_t, end_t, category)
+        rows = self._conn.execute(
+            _SELECT + where + " ORDER BY timestamp ASC", params
+        ).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    def events_for_process(self, process_guid: str) -> list[Event]:
+        rows = self._conn.execute(
+            _SELECT + " WHERE process_guid = ? ORDER BY timestamp ASC",
+            (process_guid,),
+        ).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    def children_of(self, parent_guid: str) -> list[Event]:
+        rows = self._conn.execute(
+            _SELECT + " WHERE parent_guid = ? AND category = ? ORDER BY timestamp ASC",
+            (parent_guid, "process_create"),
+        ).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    @staticmethod
+    def _event_to_row(event: Event) -> tuple[object, ...]:
+        return (
+            event.event_id,
+            _serialize_ts(event.timestamp),
+            event.host,
+            event.source,
+            event.category,
+            event.source_event_id,
+            event.process_guid,
+            event.image,
+            event.command_line,
+            event.user,
+            event.parent_guid,
+            event.parent_image,
+            event.file_hash,
+            event.pid,
+            json.dumps(event.details),
+            event.raw,
+        )
+
+    @staticmethod
+    def _row_to_event(row: sqlite3.Row) -> Event:
+        return Event(
+            event_id=row["event_id"],
+            timestamp=_parse_ts(row["timestamp"]),
+            host=row["host"],
+            source=row["source"],
+            category=row["category"],
+            source_event_id=row["source_event_id"],
+            process_guid=row["process_guid"],
+            pid=row["pid"],
+            image=row["image"],
+            command_line=row["command_line"],
+            user=row["user"],
+            parent_guid=row["parent_guid"],
+            parent_image=row["parent_image"],
+            file_hash=row["file_hash"],
+            details=json.loads(row["details"]),
+            raw=row["raw"],
+        )

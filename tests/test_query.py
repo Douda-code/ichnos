@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from ichnos.query import Query
+from ichnos.schema.event import Event
+from ichnos.store import SQLiteStore
+
+
+def _ts(micro: int = 0) -> datetime:
+    return datetime(2026, 1, 1, 12, 0, 0, micro, tzinfo=timezone.utc)
+
+
+def _pc(
+    event_id: str,
+    guid: str,
+    ts: datetime,
+    parent_guid: str | None = None,
+    **kwargs: object,
+) -> Event:
+    return Event(
+        event_id=event_id,
+        timestamp=ts,
+        host="h",
+        source="sysmon",
+        source_event_id=1,
+        category="process_create",
+        process_guid=guid,
+        parent_guid=parent_guid,
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+def test_ancestors_parent_then_grandparent() -> None:
+    gp = _pc("gp", "{gp}", _ts(0))
+    parent = _pc("p", "{p}", _ts(1), parent_guid="{gp}")
+    child = _pc("c", "{c}", _ts(2), parent_guid="{p}")
+    with SQLiteStore() as store:
+        store.add_many([gp, parent, child])
+        chain = Query(store).ancestors("{c}")
+    assert [e.event_id for e in chain] == ["p", "gp"]
+
+
+def test_ancestors_stops_on_cycle() -> None:
+    a = _pc("a", "{a}", _ts(0), parent_guid="{b}")
+    b = _pc("b", "{b}", _ts(1), parent_guid="{a}")
+    with SQLiteStore() as store:
+        store.add_many([a, b])
+        chain = Query(store).ancestors("{a}")
+    assert [e.event_id for e in chain] == ["b"]
+
+
+def test_ancestors_stops_when_parent_create_missing() -> None:
+    child = _pc("c", "{c}", _ts(0), parent_guid="{missing}")
+    with SQLiteStore() as store:
+        store.add(child)
+        assert Query(store).ancestors("{c}") == []
+
+
+def test_process_tree_three_levels_two_children() -> None:
+    root = _pc("root", "{r}", _ts(0))
+    c1 = _pc("c1", "{c1}", _ts(1), parent_guid="{r}")
+    c2 = _pc("c2", "{c2}", _ts(2), parent_guid="{r}")
+    g1 = _pc("g1", "{g1}", _ts(3), parent_guid="{c1}")
+    with SQLiteStore() as store:
+        store.add_many([root, c1, c2, g1])
+        tree = Query(store).process_tree("{r}")
+    assert tree is not None
+    assert tree.event.event_id == "root"
+    assert len(tree.children) == 2
+    by_id = {n.event.event_id: n for n in tree.children}
+    assert set(by_id) == {"c1", "c2"}
+    assert len(by_id["c1"].children) == 1
+    assert by_id["c1"].children[0].event.event_id == "g1"
+    assert by_id["c2"].children == ()
+
+
+def test_process_tree_respects_max_depth_and_max_nodes() -> None:
+    root = _pc("root", "{r}", _ts(0))
+    a = _pc("a", "{a}", _ts(1), parent_guid="{r}")
+    b = _pc("b", "{b}", _ts(2), parent_guid="{r}")
+    c = _pc("c", "{c}", _ts(3), parent_guid="{a}")
+    with SQLiteStore() as store:
+        store.add_many([root, a, b, c])
+        shallow = Query(store).process_tree("{r}", max_depth=1, max_nodes=500)
+        narrow = Query(store).process_tree("{r}", max_depth=10, max_nodes=1)
+    assert shallow is not None
+    assert shallow.children == ()
+    assert narrow is not None
+    assert narrow.event.event_id == "root"
+    assert narrow.children == ()
+
+
+def test_process_tree_unknown_guid_returns_none() -> None:
+    with SQLiteStore() as store:
+        assert Query(store).process_tree("{nope}") is None
+
+
+def test_events_for_process_time_ordered_and_scoped() -> None:
+    e1 = _pc("e1", "{x}", _ts(2))
+    e2 = Event(
+        event_id="e2",
+        timestamp=_ts(1),
+        host="h",
+        source="sysmon",
+        source_event_id=2,
+        category="network",
+        process_guid="{x}",
+    )
+    other = _pc("other", "{y}", _ts(0))
+    with SQLiteStore() as store:
+        store.add_many([e1, e2, other])
+        got = Query(store).events_for_process("{x}")
+    assert [e.event_id for e in got] == ["e2", "e1"]
