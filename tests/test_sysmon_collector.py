@@ -234,6 +234,105 @@ def test_event15_zone_transfer_token_not_present_in_details() -> None:
     assert "token=" not in detail_blob
 
 
+def test_event13_registry_set_run_key_value_mapping() -> None:
+    body = "\n".join(
+        [
+            _data("RuleName", "T1060,RunKey"),
+            _data("EventType", "SetValue"),
+            _data("UtcTime", "2026-10-22 21:00:00.000"),
+            _data("ProcessGuid", "{rg13}"),
+            _data("ProcessId", "441"),
+            _data("Image", r"C:\Windows\System32\reg.exe"),
+            _data(
+                "TargetObject",
+                r"HKU\S-1-5-21-111\Software\Microsoft\Windows\CurrentVersion\Run\SomeValue",
+            ),
+            _data("Details", r"\"C:\Temp\tool.exe\" --arg1"),
+            _data("User", r"CORP\analyst"),
+        ]
+    )
+    ev = parse_sysmon_xml(_wrap(13, 1301, body))
+    assert ev is not None
+    assert ev.category == "registry_set"
+    assert ev.process_guid == "{rg13}"
+    assert ev.pid == 441
+    assert ev.image == r"C:\Windows\System32\reg.exe"
+    assert ev.user == r"CORP\analyst"
+    assert ev.details["event_type"] == "SetValue"
+    assert (
+        ev.details["target_object"]
+        == r"HKU\S-1-5-21-111\Software\Microsoft\Windows\CurrentVersion\Run\SomeValue"
+    )
+    assert ev.details["rule_name"] == "T1060,RunKey"
+    assert ev.details["value_data"] == r"\"C:\Temp\tool.exe\" --arg1"
+
+
+def test_event12_registry_change_delete_value_without_details() -> None:
+    body = "\n".join(
+        [
+            _data("RuleName", "Context,DeviceConnectedOrUpdated"),
+            _data("EventType", "DeleteValue"),
+            _data("UtcTime", "2026-10-22 21:00:00.000"),
+            _data("ProcessGuid", "{rg12}"),
+            _data("ProcessId", "442"),
+            _data("Image", r"C:\Windows\System32\reg.exe"),
+            _data(
+                "TargetObject",
+                r"HKU\S-1-5-21-111\Software\Microsoft\Windows\CurrentVersion\Run\OldValue",
+            ),
+            _data("User", r"CORP\analyst"),
+        ]
+    )
+    ev = parse_sysmon_xml(_wrap(12, 1201, body))
+    assert ev is not None
+    assert ev.category == "registry_change"
+    assert ev.details["event_type"] == "DeleteValue"
+    assert "value_data" not in ev.details
+
+
+def test_event13_value_data_over_1000_chars_is_truncated_and_flagged() -> None:
+    long_value = "A" * 1500
+    body = "\n".join(
+        [
+            _data("EventType", "SetValue"),
+            _data("UtcTime", "2026-10-22 21:00:00.000"),
+            _data("TargetObject", r"HKU\S-1-5-21-111\Software\Run\LongValue"),
+            _data("Details", long_value),
+        ]
+    )
+    ev = parse_sysmon_xml(_wrap(13, 1302, body))
+    assert ev is not None
+    assert len(ev.details["value_data"]) == 1000
+    assert ev.details["value_data_truncated"] == "true"
+
+
+def test_event13_rule_name_dash_is_omitted() -> None:
+    body = "\n".join(
+        [
+            _data("RuleName", "-"),
+            _data("EventType", "SetValue"),
+            _data("UtcTime", "2026-10-22 21:00:00.000"),
+            _data("TargetObject", r"HKU\S-1-5-21-111\Software\Run\Value"),
+            _data("Details", "abc"),
+        ]
+    )
+    ev = parse_sysmon_xml(_wrap(13, 1303, body))
+    assert ev is not None
+    assert "rule_name" not in ev.details
+
+
+def test_registry_events_missing_target_object_raises() -> None:
+    body = "\n".join(
+        [
+            _data("EventType", "SetValue"),
+            _data("UtcTime", "2026-10-22 21:00:00.000"),
+            _data("Details", "x"),
+        ]
+    )
+    with pytest.raises(ValueError, match="TargetObject"):
+        parse_sysmon_xml(_wrap(13, 1304, body))
+
+
 def test_event255_sensor_health_mapping() -> None:
     body = "\n".join(
         [

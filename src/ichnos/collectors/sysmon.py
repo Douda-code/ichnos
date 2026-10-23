@@ -16,6 +16,8 @@ _CATEGORY = {
     1: "process_create",
     3: "network_connect",
     11: "file_create",
+    12: "registry_change",
+    13: "registry_set",
     15: "file_stream",
     22: "dns_query",
     255: "sensor_health",
@@ -112,6 +114,28 @@ def parse_sysmon_xml(xml: str) -> Event | None:
             details["IMPHASH"] = imp
 
         _apply_event15_contents(details, fields.get("Contents", ""))
+    elif sysmon_id in {12, 13}:
+        target_object = fields.get("TargetObject")
+        if not target_object:
+            raise ValueError("missing EventData TargetObject")
+        details = {
+            "event_type": fields.get("EventType", ""),
+            "target_object": target_object,
+        }
+        if details["event_type"] == "":
+            del details["event_type"]
+
+        rule_name = fields.get("RuleName", "")
+        if rule_name not in {"", "-"}:
+            details["rule_name"] = rule_name
+
+        if sysmon_id == 13:
+            value_data = fields.get("Details", "")
+            if value_data != "":
+                details["value_data"] = value_data[:1000]
+                # Registry value payloads can be long/binary-like; keep evidence but enforce bounded size.
+                if len(value_data) > 1000:
+                    details["value_data_truncated"] = "true"
     elif sysmon_id == 255:
         process_guid = None
         pid = None
