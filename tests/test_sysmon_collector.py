@@ -136,6 +136,123 @@ def test_events_3_11_22(
         assert ev.details[key] == val
 
 
+def test_event15_zone_identifier_stream_double_spaces() -> None:
+    contents = (
+        "[ZoneTransfer]  ZoneId=3  "
+        "ReferrerUrl=https://ref.example/path?token=SECRET  "
+        "HostUrl=https://download.example/file.exe?token=SECRET#frag"
+    )
+    body = "\n".join(
+        [
+            _data("RuleName", "-"),
+            _data("UtcTime", "2026-10-22 21:00:00.000"),
+            _data("ProcessGuid", "{g15}"),
+            _data("ProcessId", "123"),
+            _data("Image", r"C:\proc.exe"),
+            _data("TargetFilename", r"C:\Users\x\Downloads\a.exe:Zone.Identifier"),
+            _data("CreationUtcTime", "2026-10-22 20:59:59.000"),
+            _data("Hash", "MD5=md5v,SHA256=sha15,IMPHASH=imp15"),
+            _data("Contents", contents),
+            _data("User", r"CORP\alice"),
+        ]
+    )
+    ev = parse_sysmon_xml(_wrap(15, 1501, body))
+    assert ev is not None
+    assert ev.category == "file_stream"
+    assert ev.file_hash is None
+    assert ev.details["stream_sha256"] == "sha15"
+    assert ev.details["target_file"] == r"C:\Users\x\Downloads\a.exe"
+    assert ev.details["stream_name"] == "Zone.Identifier"
+    assert ev.details["zone_id"] == "3"
+    assert ev.details["referrer_url"] == "https://ref.example/path"
+    assert ev.details["host_url"] == "https://download.example/file.exe"
+
+
+def test_event15_plain_file_hash_and_dash_contents() -> None:
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 21:00:00.000"),
+            _data("ProcessGuid", "{g15}"),
+            _data("ProcessId", "321"),
+            _data("Image", r"C:\proc.exe"),
+            _data("TargetFilename", r"C:\Users\x\Downloads\a.exe"),
+            _data("CreationUtcTime", "2026-10-22 20:59:59.000"),
+            _data("Hash", "MD5=md5v,SHA256=sha-file,IMPHASH=imp15"),
+            _data("Contents", "-"),
+            _data("User", r"CORP\alice"),
+        ]
+    )
+    ev = parse_sysmon_xml(_wrap(15, 1502, body))
+    assert ev is not None
+    assert ev.category == "file_stream"
+    assert ev.file_hash == "sha-file"
+    assert "stream_name" not in ev.details
+    assert ev.details["contents"] == "-"
+
+
+def test_event15_zone_transfer_newline_separated_contents() -> None:
+    contents = "\n".join(
+        [
+            "[ZoneTransfer]",
+            "ZoneId=2",
+            "ReferrerUrl=https://ref.example/path?x=1",
+            "HostUrl=https://download.example/file.exe?y=2",
+        ]
+    )
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 21:00:00.000"),
+            _data("TargetFilename", r"C:\Users\x\Downloads\a.exe:Zone.Identifier"),
+            _data("Hash", "SHA256=sha15"),
+            _data("Contents", contents),
+        ]
+    )
+    ev = parse_sysmon_xml(_wrap(15, 1503, body))
+    assert ev is not None
+    assert ev.details["zone_id"] == "2"
+    assert ev.details["referrer_url"] == "https://ref.example/path"
+    assert ev.details["host_url"] == "https://download.example/file.exe"
+
+
+def test_event15_zone_transfer_token_not_present_in_details() -> None:
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 21:00:00.000"),
+            _data("TargetFilename", r"C:\Users\x\Downloads\a.exe:Zone.Identifier"),
+            _data("Hash", "SHA256=sha15"),
+            _data(
+                "Contents",
+                "[ZoneTransfer]  ReferrerUrl=https://ref.example/path?token=SECRET  "
+                "HostUrl=https://download.example/file.exe?token=SECRET",
+            ),
+        ]
+    )
+    ev = parse_sysmon_xml(_wrap(15, 1504, body))
+    assert ev is not None
+    detail_blob = "\n".join(ev.details.values())
+    assert "SECRET" not in detail_blob
+    assert "token=" not in detail_blob
+
+
+def test_event255_sensor_health_mapping() -> None:
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 21:00:00.000"),
+            _data("ID", "255-77"),
+            _data("Description", "Sysmon dropped an event due to queue pressure"),
+        ]
+    )
+    ev = parse_sysmon_xml(_wrap(255, 2551, body))
+    assert ev is not None
+    assert ev.category == "sensor_health"
+    assert ev.process_guid is None
+    assert ev.pid is None
+    assert ev.image is None
+    assert ev.user is None
+    assert ev.details["sysmon_error_id"] == "255-77"
+    assert ev.details["description"] == "Sysmon dropped an event due to queue pressure"
+
+
 def test_unsupported_event_id_returns_none() -> None:
     body = "\n".join(
         [

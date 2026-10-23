@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import subprocess
+import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from urllib.parse import urlsplit, urlunsplit
 
 from ichnos.schema.event import Event
 
@@ -14,7 +16,9 @@ _CATEGORY = {
     1: "process_create",
     3: "network_connect",
     11: "file_create",
+    15: "file_stream",
     22: "dns_query",
+    255: "sensor_health",
 }
 _EVENT1_TOP = frozenset(
     {
@@ -28,6 +32,7 @@ _EVENT1_TOP = frozenset(
     }
 )
 _COMMON_TOP = frozenset({"ProcessGuid", "ProcessId", "Image", "User"})
+_ZONE_FIELDS_RE = re.compile(r"(ZoneId|ReferrerUrl|HostUrl)=(\S*)")
 
 
 @dataclass(frozen=True)
@@ -86,6 +91,39 @@ def parse_sysmon_xml(xml: str) -> Event | None:
             details["MD5"] = md5
         if imp:
             details["IMPHASH"] = imp
+    elif sysmon_id == 15:
+        details = _details_from(fields, _COMMON_TOP | {"TargetFilename", "Hash", "Contents"})
+        target_filename = fields.get("TargetFilename", "")
+        target_file, stream_name = _split_target_stream(target_filename)
+        if target_file:
+            details["target_file"] = target_file
+        if stream_name:
+            details["stream_name"] = stream_name
+
+        md5, sha256, imp = _split_hashes(fields.get("Hash", ""))
+        if stream_name:
+            if sha256:
+                details["stream_sha256"] = sha256
+        else:
+            file_hash = sha256 or None
+        if md5:
+            details["MD5"] = md5
+        if imp:
+            details["IMPHASH"] = imp
+
+        _apply_event15_contents(details, fields.get("Contents", ""))
+    elif sysmon_id == 255:
+        process_guid = None
+        pid = None
+        image = None
+        user = None
+        details = {}
+        error_id = fields.get("ID")
+        description = fields.get("Description")
+        if error_id:
+            details["sysmon_error_id"] = error_id
+        if description:
+            details["description"] = description
     else:
         details = _details_from(fields, _COMMON_TOP)
 
@@ -105,6 +143,7 @@ def parse_sysmon_xml(xml: str) -> Event | None:
         parent_image=parent_image,
         file_hash=file_hash,
         details=details,
+        # Raw XML is evidentiary and may contain secrets; never send it to external services or an LLM.
         raw=xml,
     )
 
@@ -222,3 +261,49 @@ def _details_from(fields: dict[str, str], exclude: frozenset[str]) -> dict[str, 
     # Plain strings only so JSON persistence never sees exotic types.
     skip = exclude | {"UtcTime"}
     return {k: v for k, v in fields.items() if k not in skip and v != ""}
+
+
+def _split_target_stream(path: str) -> tuple[str, str | None]:
+    if path == "":
+        return "", None
+    stream_sep = path.find(":", 2)
+    if stream_sep == -1:
+        return path, None
+    return path[:stream_sep], path[stream_sep + 1 :] or None
+
+
+def _strip_url_secrets(url: str) -> tuple[str, bool]:
+    if url == "":
+        return "", False
+    parts = urlsplit(url)
+    sanitized = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    removed = parts.query != "" or parts.fragment != ""
+    return sanitized, removed
+
+
+def _apply_event15_contents(details: dict[str, str], contents: str) -> None:
+    if "[ZoneTransfer]" not in contents:
+        if contents != "":
+            details["contents"] = contents[:500]
+        return
+
+    zone_fields = {key: value for key, value in _ZONE_FIELDS_RE.findall(contents)}
+    zone_id = zone_fields.get("ZoneId")
+    if zone_id is not None:
+        details["zone_id"] = zone_id
+
+    stripped_any = False
+    referrer = zone_fields.get("ReferrerUrl")
+    if referrer is not None:
+        referrer_clean, referrer_stripped = _strip_url_secrets(referrer)
+        details["referrer_url"] = referrer_clean
+        stripped_any = stripped_any or referrer_stripped
+
+    host = zone_fields.get("HostUrl")
+    if host is not None:
+        host_clean, host_stripped = _strip_url_secrets(host)
+        details["host_url"] = host_clean
+        stripped_any = stripped_any or host_stripped
+
+    if stripped_any:
+        details["host_url_query_stripped"] = "true"
