@@ -1,43 +1,41 @@
-# Project notes
+# Ichnos notes
 
-## Encoding limitation
+## Lab rules
 
-The Sysmon XML is read from `wevtutil` as UTF-8 text with a fallback replacement strategy. This is enough for the common Windows event logs, but it is still a lossy fallback: any undecodable byte sequence will be replaced rather than preserved exactly. That matters for analysis of command lines and other text fields when the original Windows encoding is not cleanly representable in UTF-8. The practical result is that the app can keep reading events without crashing, but some characters may not round-trip perfectly.
+- No real malware ever. Use harmless stand-ins such as the EICAR test file and official installers.
+- VM adapter NAT only when needed; never Bridged.
+- Keep the VM disconnected for snapshots and scenarios, unless a task explicitly requires network access.
+- No shared folders.
+- Before any scenario with possibly dangerous software, turn OFF clipboard and drag-and-drop first, and reopen them only after reverting to a clean snapshot.
+- Treat anything coming out of the VM as untrusted data; never run it on the host.
+- Snapshots: `clean-base` (updates + Sysmon + Python, offline) and `ichnos-ready` (plus Ichnos). Revert, never edit snapshots.
 
-## Newest-first log order
+## Lessons learned
 
-The ingestion path reads the event log as a stream and then keeps the events in the order they were returned by the underlying Windows query. In practice, the event query is effectively newest-first when you ask for a recent window with `/rd:true`, which is useful for interactive review and for building a quick recent window of interesting events. The code does not impose a separate sort at ingest time; it relies on the telemetry source order and the query methods for later filtering.
+- Comparing `tzinfo` (an object) with a `timedelta` never matches even if both print as UTC / `0:00:00`. Compare types and offsets, not the printed form. The correct check is `utcoffset() != timedelta(0)`.
+- `0:00:00` is the UTC offset, not a time of day. Store UTC and convert to local time only for display.
+- `frozen=True` on `Event` is shallow: the `details` dict can still be mutated.
+- `wevtutil` returns events newest first; query by timestamp, not log order.
+- UNVERIFIED: network events seem to be logged slightly later than they happened (Sysmon `TimeCreated` vs `UtcTime` differed by about 16 seconds once).
+- Ancestor chains stop where the parent `process_create` is not in the database (only the newest N events are read). That is a coverage limit, not a bug; the investigator must report incomplete chains.
+- Encoding: `wevtutil` piped output uses the system ANSI code page (verified: umlauts arrive as single bytes). Characters outside that code page (tested with Greek) arrive as literal `?` and cannot be recovered. Known limitation; planned fix: read events via the Windows Event Log API (`EvtQuery`) instead of `wevtutil`. Only `read_sysmon_events` would change.
+- The rendered `Message` text of an event is unsafe to parse: Windows substitutes `%1/%2/%3` in the message template, which corrupted URLs containing `%3A` and `%2F`. Always parse the XML.
+- `.strip()` on field values slightly alters evidence; `raw` keeps the original.
+- `_split_event_xml` uses string searching; fine for `wevtutil` output but fragile.
+- UNVERIFIED: `SQLiteStore.add_new` uses `INSERT OR IGNORE`, which would also ignore non-duplicate constraint failures and count them as duplicates. Review `add_new` and decide.
+- `details` must be JSON-safe; integer dict keys come back as strings.
+- Future service: SQLite connections are per-thread; consider WAL mode.
+- Missing test: a duplicate inside `add_many` should roll back the whole batch.
+- Routine noise exists. Example: VMware Tools (`vmtoolsd.exe`) starts `cmd.exe`, which runs `ipconfig.exe`; Edge deleting its own Run key value is routine. The analyzer must separate routine activity from user-caused activity.
+- Sysmon can only record from install time onward.
+- Sysmon config (hash prefix `055FEBC6`) is mostly include-based for registry, file create, stream hash, network, and process terminate: for those types, "no event" means "no rule matched", not "it did not happen". `ProcessCreate` and `DnsQuery` are exclude-based, so excluded processes are invisible to Ichnos.
+- Sysmon dropped events from its driver queue during VM setup (sensor_health category, ID 255 "QUEUE"); none were near the 7-Zip scenario. Ichnos must store the Sysmon config hash with the data and report coverage gaps.
+- UNVERIFIED/unexplained: `-c` reported image loading disabled, yet drop reports list `ImageLoad`; "media is write protected" configuration errors preceded several queue drops.
+- For file_stream (ID 15), the `Hash` of a `:Zone.Identifier` event is the hash of the stream, not the file; the file hash is on the plain event.
 
-## Incomplete-history limit
+## Scenario 1 (7-Zip install) result
 
-The Sysmon query is bounded by `max_events` and by the Windows `wevtutil`/event log window. That means the database will only ever contain a partial history unless the caller deliberately requests a larger or repeated window. This is an intentional limitation of the design: it avoids infinite reads and keeps the pipeline bounded while still capturing recent activity. It also means the project is best thought of as a sampled recent-history store rather than a complete forensic archive.
-
-## Module summaries
-
-### `src/ichnos/schema/event.py`
-
-This module defines the canonical `Event` dataclass. It represents one sysmon event as a typed object with a timestamp, host, source, event ID, category, process metadata, and arbitrary extra data in `details`. It also enforces that the timestamp is timezone-aware and UTC, which keeps comparisons and database serialization consistent.
-
-### `src/ichnos/store/sqlite_store.py`
-
-This module is the persistence layer. It creates and manages the SQLite schema, serializes `Event` objects to rows, stores them in a single table, and exposes retrieval and filtering helpers such as window queries, process lookups, and parent-child process queries. It intentionally keeps the strict add methods as fail-fast paths so duplicates are not silently ignored in the main write API.
-
-### `src/ichnos/collectors/sysmon.py`
-
-This module reads Sysmon XML from the Windows event log and converts each event into the project’s `Event` dataclass. It parses root XML, extracts required fields, discards unsupported event IDs, and records malformed XML separately. The `ReadResult` object is a summary of what was accepted, what was unsupported, and what was malformed.
-
-### `src/ichnos/query/api.py`
-
-This module provides query helpers that sit on top of the SQLite store. It can list events in a time window, find process ancestors, and build a process tree from parent-child process relationships. The idea is to make later investigation and graph-style reporting easier without making the storage layer responsible for analysis logic.
-
-### `src/ichnos/ingest.py`
-
-This module is the ingestion boundary. It calls the Sysmon reader, inserts the accepted events using the bulk `add_new` path, and reports how many rows were inserted, how many were duplicates, and how many were unsupported or malformed. It is intentionally thin, so the database write behavior and the log reader remain cleanly separated.
-
-### `milestone.py`
-
-This is a tiny runtime marker used to record a development checkpoint. It prints a UTC timestamp so I can quickly note when a milestone was reached or when a pipeline iteration was tested.
-
-### `tests/`
-
-The tests validate the event schema, SQLite store behavior, Sysmon parsing, query logic, and ingest pipeline. They make the project easier to reason about and act as a safety net for repeated changes.
+- Q1: TODO (author): fill in answered / partly / missing by hand.
+- Q2: TODO (author): fill in answered / partly / missing by hand.
+- Q3: TODO (author): fill in answered / partly / missing by hand.
+- Q4: TODO (author): fill in answered / partly / missing by hand.
