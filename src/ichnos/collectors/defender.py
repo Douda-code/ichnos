@@ -1,0 +1,268 @@
+from __future__ import annotations
+
+import subprocess
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit, urlunsplit
+
+from ichnos.collectors.sysmon import ReadResult, _require, _split_event_xml
+from ichnos.schema.event import Event
+
+_NS = "http://schemas.microsoft.com/win/2004/08/events/event"
+_T = f"{{{_NS}}}"
+_CATEGORY = {
+    1116: "defender_detection",
+    1117: "defender_action",
+}
+_DETAIL_MAP = {
+    "detection_id": "Detection ID",
+    "detection_time": "Detection Time",
+    "threat_id": "Threat ID",
+    "threat_name": "Threat Name",
+    "severity": "Severity Name",
+    "category": "Category Name",
+    "detection_source": "Source Name",
+    "origin": "Origin Name",
+    "detection_type": "Type Name",
+    "action": "Action Name",
+    "status_code": "Status Code",
+    "state": "State",
+    "error_code": "Error Code",
+    "error_description": "Error Description",
+    "additional_actions": "Additional Actions String",
+    "remediation_user": "Remediation User",
+    "intel_version": "Security intelligence Version",
+    "engine_version": "Engine Version",
+}
+
+
+def parse_defender_xml(xml: str) -> Event | None:
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError as exc:
+        raise ValueError(f"malformed Defender XML: {exc}") from exc
+    if root.tag != f"{_T}Event":
+        raise ValueError("root element is not Event")
+
+    system = root.find(f"{_T}System")
+    if system is None:
+        raise ValueError("missing System element")
+
+    event_id_text = _require(system, "EventID", "System.EventID")
+    computer = _require(system, "Computer", "System.Computer")
+    record_id_text = _require(system, "EventRecordID", "System.EventRecordID")
+    try:
+        event_id = int(event_id_text)
+    except ValueError as exc:
+        raise ValueError(f"invalid System.EventID: {event_id_text!r}") from exc
+    try:
+        record_id = int(record_id_text)
+    except ValueError as exc:
+        raise ValueError(f"invalid System.EventRecordID: {record_id_text!r}") from exc
+
+    category = _CATEGORY.get(event_id)
+    if category is None:
+        return None
+
+    time_created = system.find(f"{_T}TimeCreated")
+    if time_created is None:
+        raise ValueError("missing TimeCreated element")
+    system_time = time_created.get("SystemTime")
+    if not system_time:
+        raise ValueError("missing TimeCreated/@SystemTime")
+    timestamp = _parse_defender_system_time(system_time)
+
+    fields = _event_data_fields(root)
+    details: dict[str, str] = {}
+    for key, field_name in _DETAIL_MAP.items():
+        value = fields.get(field_name, "").strip()
+        if value:
+            details[key] = value
+
+    user = fields.get("Detection User", "").strip() or None
+    pid, path_details = _parse_path_details(fields.get("Path", ""))
+    details.update(path_details)
+
+    return Event(
+        event_id=f"defender:{computer}:{record_id}",
+        timestamp=timestamp,
+        host=computer,
+        source="defender",
+        source_event_id=event_id,
+        category=category,
+        pid=pid,
+        image=None,
+        process_guid=None,
+        user=user,
+        details=details,
+        # Raw XML may include secrets and local evidence; never send it to an external service or an LLM.
+        raw=xml,
+    )
+
+
+def read_defender_events(
+    max_events: int = 1000,
+    encoding: str = "mbcs",
+) -> ReadResult:
+    try:
+        proc = subprocess.run(
+            [
+                "wevtutil",
+                "qe",
+                "Microsoft-Windows-Windows Defender/Operational",
+                "/f:xml",
+                f"/c:{max_events}",
+                "/rd:true",
+            ],
+            capture_output=True,
+            text=True,
+            encoding=encoding,
+            errors="replace",
+            timeout=30,
+            shell=False,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise OSError("wevtutil timed out after 30 seconds") from exc
+    if proc.returncode != 0:
+        raise OSError(proc.stderr.strip() or f"wevtutil exited {proc.returncode}")
+
+    events: list[Event] = []
+    unsupported = 0
+    malformed: list[str] = []
+    for chunk in _split_event_xml(proc.stdout):
+        try:
+            parsed = parse_defender_xml(chunk)
+        except ValueError as exc:
+            malformed.append(str(exc))
+            continue
+        if parsed is None:
+            unsupported += 1
+            continue
+        events.append(parsed)
+    return ReadResult(events=events, unsupported=unsupported, malformed=malformed)
+
+
+def _event_data_fields(root: ET.Element) -> dict[str, str]:
+    block = root.find(f"{_T}EventData")
+    if block is None:
+        raise ValueError("missing EventData element")
+    out: dict[str, str] = {}
+    for node in block.findall(f"{_T}Data"):
+        name = node.get("Name")
+        if not name:
+            continue
+        out[name] = (node.text or "").strip()
+    return out
+
+
+def _parse_defender_system_time(text: str) -> datetime:
+    value = text.strip()
+    if value.endswith("Z"):
+        value = value[:-1]
+    if "." in value:
+        base, fraction = value.rsplit(".", 1)
+        if len(fraction) > 6:
+            # strptime accepts at most six fractional digits for %f. Truncate to six
+            # digits so the timestamp stays parseable while keeping UTC semantics.
+            value = f"{base}.{fraction[:6]}"
+    else:
+        value = value
+    if "T" in value:
+        try:
+            dt = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%f")
+        except ValueError:
+            dt = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S")
+    else:
+        dt = datetime.strptime(value, "%Y-%m-%d %H:%M:%S.%f")
+    return dt.replace(tzinfo=timezone.utc)
+
+
+def _parse_path_details(path_text: str) -> tuple[int | None, dict[str, str]]:
+    pid: int | None = None
+    details: dict[str, str] = {}
+    if not path_text.strip():
+        return pid, details
+
+    items = [item.strip() for item in path_text.split(";") if item.strip()]
+    if not items:
+        return pid, {"path": _strip_query_fragment(path_text)[:500]}
+
+    matched = False
+    for item in items:
+        if item.startswith("file:_"):
+            file_path = item[len("file:_") :].strip()
+            if file_path:
+                details["file_path"] = file_path
+                matched = True
+        elif item.startswith("webfile:_"):
+            payload = item[len("webfile:_") :].strip()
+            web_parts = [part.strip() for part in payload.split("|") if part.strip()]
+            if web_parts:
+                matched = True
+                file_path = web_parts[0]
+                if file_path:
+                    details["file_path"] = file_path
+                if len(web_parts) > 1:
+                    url_value = web_parts[1]
+                    clean_url, stripped = _strip_url_query_and_fragment(url_value)
+                    details["source_url"] = clean_url
+                    if stripped:
+                        details["source_url_query_stripped"] = "true"
+                token_parts: list[str] = []
+                for part in web_parts[2:]:
+                    token_parts.extend(part.split(","))
+                for token in token_parts:
+                    token = token.strip()
+                    if token.startswith("pid:"):
+                        try:
+                            pid = int(token[4:])
+                        except ValueError:
+                            pid = None
+                    elif token.startswith("ProcessStart:"):
+                        value = token[len("ProcessStart:") :]
+                        proc_start = _parse_filetime(value)
+                        if proc_start is not None:
+                            details["process_start_utc"] = proc_start
+
+    if matched:
+        return pid, details
+    return pid, {"path": _strip_query_fragment(path_text)[:500]}
+
+
+def _strip_url_query_and_fragment(url: str) -> tuple[str, bool]:
+    parsed = urlsplit(url)
+    if not parsed.scheme and not parsed.netloc and not parsed.path:
+        return url, False
+    if not parsed.query and not parsed.fragment:
+        return url, False
+    cleaned = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+    return cleaned, True
+
+
+def _strip_query_fragment(value: str) -> str:
+    if "?" in value:
+        return value.split("?", 1)[0]
+    if "#" in value:
+        return value.split("#", 1)[0]
+    return value
+
+
+def _parse_filetime(raw_value: str) -> str | None:
+    value = raw_value.strip()
+    if not value:
+        return None
+    try:
+        ticks = int(value)
+    except ValueError:
+        return None
+    if ticks < 0:
+        return None
+    try:
+        # FILETIME is a count of 100 ns ticks since 1601-01-01 UTC. Converting it to a
+        # datetime lets us correlate detections with the matching Sysmon process_create
+        # event by (pid, process start time).
+        dt = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=ticks / 10.0)
+    except OverflowError:
+        return None
+    return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
