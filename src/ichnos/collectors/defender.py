@@ -13,6 +13,7 @@ _T = f"{{{_NS}}}"
 _CATEGORY = {
     1116: "defender_detection",
     1117: "defender_action",
+    5007: "defender_config_change",
 }
 _DETAIL_MAP = {
     "detection_id": "Detection ID",
@@ -82,6 +83,30 @@ def parse_defender_xml(xml: str) -> Event | None:
     user = fields.get("Detection User", "").strip() or None
     pid, path_details = _parse_path_details(fields.get("Path", ""))
     details.update(path_details)
+
+    if event_id == 5007:
+        # We intentionally ignore the Windows security UserID here. Defender's service
+        # account is the actor for config changes, not the admin or analyst who made the
+        # registry value change, so it would misattribute the event.
+        user = None
+        pid = None
+        details = {}
+        for key, value in _parse_5007_details(fields).items():
+            details[key] = value
+        return Event(
+            event_id=f"defender:{computer}:{record_id}",
+            timestamp=timestamp,
+            host=computer,
+            source="defender",
+            source_event_id=event_id,
+            category="defender_config_change",
+            pid=None,
+            image=None,
+            process_guid=None,
+            user=None,
+            details=details,
+            raw=xml,
+        )
 
     return Event(
         event_id=f"defender:{computer}:{record_id}",
@@ -266,3 +291,49 @@ def _parse_filetime(raw_value: str) -> str | None:
     except OverflowError:
         return None
     return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _parse_5007_details(fields: dict[str, str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    old_value = fields.get("Old Value", "").strip()
+    new_value = fields.get("New Value", "").strip()
+
+    if old_value:
+        old_value, old_truncated = _cap_detail(old_value)
+        out["old_value"] = old_value
+        if old_truncated:
+            out["value_truncated"] = "true"
+        old_key, old_val = _split_setting_value(old_value)
+        if old_key is not None:
+            out["old_setting"] = old_key
+            out["old_setting_value"] = old_val
+
+    if new_value:
+        new_value, new_truncated = _cap_detail(new_value)
+        out["new_value"] = new_value
+        if new_truncated:
+            out["value_truncated"] = "true"
+        new_key, new_val = _split_setting_value(new_value)
+        if new_key is not None:
+            out["setting"] = new_key
+            out["setting_value"] = new_val
+
+    return out
+
+
+def _cap_detail(value: str) -> tuple[str, bool]:
+    if len(value) <= 1000:
+        return value, False
+    return value[:1000], True
+
+
+def _split_setting_value(value: str) -> tuple[str | None, str | None]:
+    sep = " = "
+    idx = value.rfind(sep)
+    if idx <= 0 or idx == len(value) - len(sep):
+        return None, None
+    left = value[:idx].strip()
+    right = value[idx + len(sep) :].strip()
+    if not left or not right:
+        return None, None
+    return left, right

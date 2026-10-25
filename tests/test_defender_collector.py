@@ -197,3 +197,80 @@ def test_ingest_defender_returns_report_and_uses_store() -> None:
     ]
     assert store.get("defender:one") == first
     assert store.get("defender:two") == second
+
+
+def test_defender_event5007_parses_config_change() -> None:
+    body = "\n".join(
+        [
+            _data("Product Name", "Microsoft Defender Antivirus"),
+            _data("Product Version", "4.18.25090.4"),
+            _data(
+                "Old Value",
+                "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Threats\\ThreatIDDefaultAction\\17463 = 0x5",
+            ),
+            _data(
+                "New Value",
+                "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Threats\\ThreatIDDefaultAction\\17463 = 0x6",
+            ),
+        ]
+    )
+    ev = parse_defender_xml(_wrap(5007, 5001, body))
+    assert ev is not None
+    assert ev.category == "defender_config_change"
+    assert ev.event_id == "defender:HOST1:5001"
+    assert ev.source == "defender"
+    assert ev.pid is None
+    assert ev.user is None
+    assert ev.details["old_value"] == "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Threats\\ThreatIDDefaultAction\\17463 = 0x5"
+    assert ev.details["new_value"] == "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Threats\\ThreatIDDefaultAction\\17463 = 0x6"
+    assert ev.details["setting"] == r"HKLM\SOFTWARE\Microsoft\Windows Defender\Threats\ThreatIDDefaultAction\17463"
+    assert ev.details["setting_value"] == "0x6"
+    assert ev.details["old_setting"] == r"HKLM\SOFTWARE\Microsoft\Windows Defender\Threats\ThreatIDDefaultAction\17463"
+    assert ev.details["old_setting_value"] == "0x5"
+
+
+def test_defender_event5007_empty_old_value_is_omitted() -> None:
+    body = "\n".join(
+        [
+            _data("Product Name", "Microsoft Defender Antivirus"),
+            _data("Old Value", ""),
+            _data("New Value", "HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Threats\\ThreatIDDefaultAction\\17463 = 0x6"),
+        ]
+    )
+    ev = parse_defender_xml(_wrap(5007, 5002, body))
+    assert ev is not None
+    assert "old_value" not in ev.details
+    assert "old_setting" not in ev.details
+    assert ev.details["setting"] == r"HKLM\SOFTWARE\Microsoft\Windows Defender\Threats\ThreatIDDefaultAction\17463"
+    assert ev.details["setting_value"] == "0x6"
+
+
+def test_defender_event5007_no_equals_sign_does_not_raise() -> None:
+    body = "\n".join(
+        [
+            _data("Product Name", "Microsoft Defender Antivirus"),
+            _data("New Value", "plain text no equals sign"),
+        ]
+    )
+    ev = parse_defender_xml(_wrap(5007, 5003, body))
+    assert ev is not None
+    assert ev.details["new_value"] == "plain text no equals sign"
+    assert "setting" not in ev.details
+    assert "setting_value" not in ev.details
+
+
+def test_defender_event5007_long_value_is_cut_and_flagged() -> None:
+    long_value = "X" * 1500
+    raw = f"HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Threats\\ThreatIDDefaultAction\\17463 = {long_value}"
+    body = "\n".join(
+        [
+            _data("Product Name", "Microsoft Defender Antivirus"),
+            _data("New Value", raw),
+        ]
+    )
+    ev = parse_defender_xml(_wrap(5007, 5004, body))
+    assert ev is not None
+    assert ev.details["new_value"] == raw[:1000]
+    assert ev.details["setting"] == r"HKLM\SOFTWARE\Microsoft\Windows Defender\Threats\ThreatIDDefaultAction\17463"
+    assert ev.details["setting_value"] == raw[:1000].split(" = ", 1)[1]
+    assert ev.details["value_truncated"] == "true"
