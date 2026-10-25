@@ -1,10 +1,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
+
+
+@dataclass(frozen=True)
+class DetectionChain:
+    detection_events: tuple[Event, ...]
+    process: Event | None
+    process_events: tuple[Event, ...]
+    config_changes: tuple[Event, ...]
+    coverage_gaps: tuple[Event, ...]
+    caveats: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -81,6 +91,110 @@ class Query:
             return ProcessNode(event=event, children=tuple(kids))
 
         return build(root, 0)
+
+    def process_for_detection(
+        self,
+        detection: Event,
+        tolerance_seconds: float = 2.0,
+    ) -> Event | None:
+        if detection.pid is None:
+            return None
+        start_text = detection.details.get("process_start_utc")
+        if not start_text:
+            return None
+        try:
+            start_ts = datetime.strptime(start_text, "%Y-%m-%dT%H:%M:%S.%fZ").replace(
+                tzinfo=timezone.utc,
+            )
+        except ValueError:
+            try:
+                start_ts = datetime.strptime(start_text, "%Y-%m-%dT%H:%M:%S.%f").replace(
+                    tzinfo=timezone.utc,
+                )
+            except ValueError:
+                return None
+
+        window_start = start_ts - timedelta(seconds=tolerance_seconds)
+        window_end = start_ts + timedelta(seconds=tolerance_seconds)
+        candidates = self.events_in_window(window_start, window_end, category="process_create")
+        matches = [ev for ev in candidates if ev.pid == detection.pid]
+        if not matches:
+            return None
+        return min(matches, key=lambda ev: abs((ev.timestamp - start_ts).total_seconds()))
+
+    def detection_chain(
+        self,
+        detection: Event,
+        after_seconds: float = 300,
+        padding_seconds: float = 120,
+    ) -> DetectionChain:
+        if detection.category not in {"defender_detection", "defender_action"}:
+            raise ValueError("detection must be a defender detection or action event")
+
+        detection_id = detection.details.get("detection_id")
+        if detection_id is None:
+            raise ValueError("detection is missing detection_id")
+
+        window_start = detection.timestamp - timedelta(hours=1)
+        window_end = detection.timestamp + timedelta(hours=1)
+        siblings: list[Event] = []
+        seen_event_ids: set[str] = set()
+        for category in ("defender_detection", "defender_action"):
+            for ev in self.events_in_window(window_start, window_end, category=category):
+                if ev.details.get("detection_id") != detection_id:
+                    continue
+                if ev.event_id in seen_event_ids:
+                    continue
+                seen_event_ids.add(ev.event_id)
+                siblings.append(ev)
+        siblings.sort(key=lambda ev: ev.timestamp)
+
+        process = self.process_for_detection(detection)
+        process_events: tuple[Event, ...] = ()
+        if process is not None and process.process_guid is not None:
+            events = self.events_for_process(process.process_guid)
+            process_events = tuple(events[:500])
+
+        if not siblings:
+            siblings = (detection,)
+        chain_start = min(ev.timestamp for ev in siblings)
+        chain_end = max(ev.timestamp for ev in siblings)
+
+        threat_id = detection.details.get("threat_id")
+        config_changes: list[Event] = []
+        if threat_id:
+            config_start = chain_start
+            config_end = chain_start + timedelta(seconds=after_seconds)
+            for ev in self.events_in_window(config_start, config_end, category="defender_config_change"):
+                new_value = (ev.details.get("new_value") or "").strip()
+                setting = (ev.details.get("setting") or "").strip()
+                probe = f"ThreatIDDefaultAction\\{threat_id}"
+                if probe in new_value or probe in setting:
+                    config_changes.append(ev)
+        config_changes = sorted(config_changes, key=lambda ev: ev.timestamp)
+
+        coverage_start = chain_start - timedelta(seconds=padding_seconds)
+        coverage_end = chain_end + timedelta(seconds=padding_seconds)
+        coverage_gaps = tuple(
+            self.events_in_window(coverage_start, coverage_end, category="sensor_health")
+        )
+
+        caveats: list[str] = []
+        if process is None:
+            caveats.append("No Sysmon process matched this detection (pid and start time).")
+        if coverage_gaps:
+            caveats.append("Sysmon reported dropped events near this time; the evidence may be incomplete.")
+        if config_changes:
+            caveats.append("A Defender setting for this threat changed, but the event records no user or process, so who changed it is unknown.")
+
+        return DetectionChain(
+            detection_events=tuple(siblings),
+            process=process,
+            process_events=process_events,
+            config_changes=tuple(config_changes),
+            coverage_gaps=coverage_gaps,
+            caveats=tuple(caveats),
+        )
 
     def _process_create(self, process_guid: str) -> Event | None:
         for ev in self._store.events_for_process(process_guid):
