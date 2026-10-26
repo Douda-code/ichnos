@@ -10,16 +10,19 @@ from ichnos.collectors.sysmon import parse_sysmon_xml, read_sysmon_events
 _NS = 'xmlns="http://schemas.microsoft.com/win/2004/08/events/event"'
 
 
-def _wrap(event_id: int, record_id: int, body: str) -> str:
-    return f"""<Event {_NS}>
-  <System>
-    <EventID>{event_id}</EventID>
-    <Computer>HOST1</Computer>
-    <EventRecordID>{record_id}</EventRecordID>
-  </System>
-  <EventData>
+def _wrap(event_id: int, record_id: int, body: str, system_time: str | None = None) -> str:
+        time_created = (
+                f'    <TimeCreated SystemTime="{system_time}" />\n' if system_time is not None else ""
+        )
+        return f"""<Event {_NS}>
+    <System>
+        <EventID>{event_id}</EventID>
+        <Computer>HOST1</Computer>
+        <EventRecordID>{record_id}</EventRecordID>
+{time_created}  </System>
+    <EventData>
 {body}
-  </EventData>
+    </EventData>
 </Event>"""
 
 
@@ -395,6 +398,72 @@ def test_timestamp_utc_aware_with_milliseconds() -> None:
     assert ev is not None
     assert ev.timestamp.tzinfo == timezone.utc
     assert ev.timestamp.microsecond == 921000
+
+
+def test_large_utctime_skew_uses_logged_at_and_keeps_original_utc_time() -> None:
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-23 17:23:05.058"),
+            _data("ProcessGuid", "{p}"),
+            _data("ProcessId", "99"),
+            _data("Image", "proc.exe"),
+            _data("QueryName", "bad.example"),
+        ]
+    )
+    ev = parse_sysmon_xml(
+        _wrap(
+            22,
+            3001,
+            body,
+            system_time="2026-10-25T21:51:34.3470000Z",
+        )
+    )
+    assert ev is not None
+    assert ev.timestamp.isoformat(timespec="milliseconds") == "2026-10-25T21:51:34.347+00:00"
+    assert ev.details["logged_at_utc"] == "2026-10-25T21:51:34.347Z"
+    assert ev.details["sysmon_utc_time"] == "2026-10-23T17:23:05.058Z"
+    assert abs(int(ev.details["clock_skew_seconds"]) - 192000) < 5000
+    assert ev.details["timestamp_source"] == "log_time"
+
+
+def test_small_utctime_skew_keeps_sysmon_utc_time() -> None:
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 21:00:00.000"),
+            _data("ProcessGuid", "{p}"),
+            _data("ProcessId", "99"),
+            _data("Image", "proc.exe"),
+            _data("DestinationIp", "10.0.0.5"),
+        ]
+    )
+    ev = parse_sysmon_xml(
+        _wrap(
+            3,
+            3002,
+            body,
+            system_time="2026-10-22T21:00:02.0000000Z",
+        )
+    )
+    assert ev is not None
+    assert ev.timestamp.isoformat(timespec="milliseconds") == "2026-10-22T21:00:00.000+00:00"
+    assert ev.details["logged_at_utc"] == "2026-10-22T21:00:02.000Z"
+    assert ev.details["timestamp_source"] == "sysmon_utc_time"
+    assert "clock_skew_seconds" not in ev.details
+    assert "sysmon_utc_time" not in ev.details
+
+
+def test_missing_system_time_does_not_raise_and_uses_sysmon_utc_time() -> None:
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 21:00:00.000"),
+            _data("ProcessGuid", "{p}"),
+        ]
+    )
+    ev = parse_sysmon_xml(_wrap(1, 3003, body))
+    assert ev is not None
+    assert ev.timestamp.isoformat(timespec="milliseconds") == "2026-10-22T21:00:00.000+00:00"
+    assert ev.details["timestamp_source"] == "sysmon_utc_time"
+    assert "logged_at_utc" not in ev.details
 
 
 def test_command_line_preserves_non_ascii() -> None:

@@ -70,7 +70,8 @@ def parse_sysmon_xml(xml: str) -> Event | None:
     utc_raw = fields.get("UtcTime")
     if not utc_raw:
         raise ValueError("missing EventData UtcTime")
-    timestamp = _parse_utc(utc_raw)
+    utc_time = _parse_utc(utc_raw)
+    timestamp = utc_time
 
     process_guid = fields.get("ProcessGuid")
     pid = _optional_int(fields.get("ProcessId"), "ProcessId")
@@ -150,6 +151,28 @@ def parse_sysmon_xml(xml: str) -> Event | None:
             details["description"] = description
     else:
         details = _details_from(fields, _COMMON_TOP)
+
+    time_created = system.find(f"{_T}TimeCreated")
+    system_time = time_created.get("SystemTime") if time_created is not None else None
+    if system_time:
+        try:
+            logged_at = _parse_system_time(system_time)
+        except ValueError:
+            details["timestamp_source"] = "sysmon_utc_time"
+        else:
+            details["logged_at_utc"] = _iso_utc(logged_at)
+            skew = (logged_at - utc_time).total_seconds()
+            if abs(skew) > 30:
+                # One wrong source clock must not hide events from time-window queries.
+                # Keep the original UtcTime as evidence while anchoring queries on log time.
+                timestamp = logged_at
+                details["sysmon_utc_time"] = _iso_utc(utc_time)
+                details["clock_skew_seconds"] = str(round(skew))
+                details["timestamp_source"] = "log_time"
+            else:
+                details["timestamp_source"] = "sysmon_utc_time"
+    else:
+        details["timestamp_source"] = "sysmon_utc_time"
 
     return Event(
         event_id=f"sysmon:{computer}:{record_id}",
@@ -257,6 +280,30 @@ def _parse_utc(text: str) -> datetime:
         return datetime.strptime(text, _UTC_FMT).replace(tzinfo=timezone.utc)
     except ValueError as exc:
         raise ValueError(f"invalid UtcTime: {text!r}") from exc
+
+
+def _parse_system_time(text: str) -> datetime:
+    value = text.strip()
+    if value.endswith("Z"):
+        value = value[:-1]
+    if "." in value:
+        base, fraction = value.rsplit(".", 1)
+        if len(fraction) > 6:
+            # strptime accepts at most six fractional digits for %f; Windows log time
+            # commonly has seven digits, so truncate to keep parseable UTC precision.
+            value = f"{base}.{fraction[:6]}"
+    try:
+        dt = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%f")
+    except ValueError:
+        try:
+            dt = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S")
+        except ValueError as exc:
+            raise ValueError(f"invalid SystemTime: {text!r}") from exc
+    return dt.replace(tzinfo=timezone.utc)
+
+
+def _iso_utc(dt: datetime) -> str:
+    return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _optional_int(text: str | None, label: str) -> int | None:
