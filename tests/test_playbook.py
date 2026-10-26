@@ -234,6 +234,51 @@ def test_playbook_fixed_caveats_always_present() -> None:
     )
 
 
+def test_playbook_wording_by_defender_category() -> None:
+    detection = _event(
+        "def-word-1116",
+        category="defender_detection",
+        source="defender",
+        source_event_id=1116,
+        timestamp=_ts(1),
+        pid=1,
+        details={
+            "detection_id": "det-word",
+            "threat_id": "2",
+            "threat_name": "Tool:Win32/EICAR_Test_File",
+            "severity": "Severe",
+            "process_start_utc": "2026-10-25T21:52:01.000Z",
+        },
+    )
+    action = _event(
+        "def-word-1117",
+        category="defender_action",
+        source="defender",
+        source_event_id=1117,
+        timestamp=_ts(2),
+        pid=1,
+        details={
+            "detection_id": "det-word",
+            "threat_id": "2",
+            "threat_name": "Tool:Win32/EICAR_Test_File",
+            "action": "Not Applicable",
+            "process_start_utc": "2026-10-25T21:52:01.000Z",
+        },
+    )
+
+    with SQLiteStore() as store:
+        store.add_many([detection, action])
+        report = run_detection_playbook(Query(store), detection)
+
+    summary_by_id = {entry.event_id: entry.summary for entry in report.entries}
+    assert (
+        summary_by_id["def-word-1116"]
+        == "Defender detected Tool:Win32/EICAR_Test_File (severity: Severe)"
+    )
+    assert summary_by_id["def-word-1117"] == "Defender took action on Tool:Win32/EICAR_Test_File"
+    assert "Not Applicable" not in summary_by_id["def-word-1117"]
+
+
 def test_render_report_sanitizes_and_caps_attacker_controlled_text() -> None:
     long_url = "https://example.org/" + ("a" * 1000)
     process = _event(
@@ -259,6 +304,7 @@ def test_render_report_sanitizes_and_caps_attacker_controlled_text() -> None:
             "detection_id": "det-clean",
             "threat_id": "7",
             "threat_name": "SafeName",
+            "severity": "Low",
             "process_start_utc": "2026-10-25T21:52:00.000Z",
         },
     )
@@ -270,10 +316,204 @@ def test_render_report_sanitizes_and_caps_attacker_controlled_text() -> None:
     text = render_report(report)
     assert "overrode" not in text.lower()
     assert "SECRET_RAW_XML" not in text
+    process_line = next(line for line in text.splitlines() if "(sys-clean)" in line)
+    assert process_line.endswith("(sys-clean)")
+    assert ")  (sys-clean)" in process_line
     for line in text.splitlines():
         assert "\n" not in line
         assert len(line) <= 600
     assert "..." in text
+
+
+def test_download_evidence_dns_entry_present_and_labeled() -> None:
+    detection = _event(
+        "def-dns",
+        category="defender_detection",
+        source="defender",
+        source_event_id=1116,
+        timestamp=_ts(0),
+        pid=123,
+        details={
+            "detection_id": "det-dns",
+            "threat_id": "3",
+            "threat_name": "ExampleThreat",
+            "severity": "High",
+            "source_url": "https://secure.example.org/a.zip",
+            "process_start_utc": "2026-10-25T21:52:00.000Z",
+        },
+    )
+    dns = _event(
+        "sys-dns",
+        category="dns_query",
+        source="sysmon",
+        source_event_id=22,
+        timestamp=_ts(-20),
+        details={"QueryName": "secure.example.org"},
+    )
+
+    with SQLiteStore() as store:
+        store.add_many([detection, dns])
+        report = run_detection_playbook(Query(store), detection)
+
+    dns_entry = next(entry for entry in report.entries if entry.event_id == "sys-dns")
+    assert dns_entry.summary.endswith("(matched by host name and time, not by process)")
+
+
+def test_download_evidence_none_found_adds_caveat() -> None:
+    detection = _event(
+        "def-no-dns",
+        category="defender_detection",
+        source="defender",
+        source_event_id=1116,
+        timestamp=_ts(0),
+        pid=123,
+        details={
+            "detection_id": "det-no-dns",
+            "threat_id": "3",
+            "threat_name": "ExampleThreat",
+            "severity": "High",
+            "source_url": "https://secure.example.org/a.zip",
+            "process_start_utc": "2026-10-25T21:52:00.000Z",
+        },
+    )
+
+    with SQLiteStore() as store:
+        store.add(detection)
+        report = run_detection_playbook(Query(store), detection)
+
+    assert "No DNS or network event for the download host was recorded." in report.caveats
+
+
+def test_download_evidence_ignores_unrelated_host() -> None:
+    detection = _event(
+        "def-host",
+        category="defender_detection",
+        source="defender",
+        source_event_id=1116,
+        timestamp=_ts(0),
+        pid=55,
+        details={
+            "detection_id": "det-host",
+            "threat_id": "9",
+            "threat_name": "AnotherThreat",
+            "severity": "Medium",
+            "source_url": "https://secure.example.org/a.zip",
+            "process_start_utc": "2026-10-25T21:52:00.000Z",
+        },
+    )
+    unrelated_dns = _event(
+        "sys-dns-other",
+        category="dns_query",
+        source="sysmon",
+        source_event_id=22,
+        timestamp=_ts(-15),
+        details={"QueryName": "other.example.org"},
+    )
+
+    with SQLiteStore() as store:
+        store.add_many([detection, unrelated_dns])
+        report = run_detection_playbook(Query(store), detection)
+
+    assert all(entry.event_id != "sys-dns-other" for entry in report.entries)
+
+
+def test_report_sections_and_summaries_exclude_interpretive_words_and_raw_xml() -> None:
+    parent = _event(
+        "sys-parent-safe",
+        category="process_create",
+        source="sysmon",
+        source_event_id=1,
+        timestamp=_ts(-10),
+        process_guid="{safe-parent}",
+        image=r"C:\Windows\explorer.exe",
+        pid=50,
+        raw="<Event>parent</Event>",
+    )
+    process = _event(
+        "sys-proc-safe",
+        category="process_create",
+        source="sysmon",
+        source_event_id=1,
+        timestamp=_ts(0),
+        process_guid="{safe-proc}",
+        parent_guid="{safe-parent}",
+        parent_image=r"C:\Windows\explorer.exe",
+        pid=200,
+        image=r"C:\Tools\tool.exe",
+        command_line="cmd /c echo test",
+        raw="<Event>process</Event>",
+    )
+    detection = _event(
+        "def-safe-1116",
+        category="defender_detection",
+        source="defender",
+        source_event_id=1116,
+        timestamp=_ts(2),
+        pid=200,
+        details={
+            "detection_id": "det-safe-1",
+            "threat_id": "17463",
+            "threat_name": "Tool:Win32/EICAR_Test_File",
+            "severity": "Severe",
+            "file_path": r"C:\Users\u\Downloads\sample.exe",
+            "process_start_utc": "2026-10-25T21:52:00.000Z",
+        },
+        raw="<Event>detection</Event>",
+    )
+    action = _event(
+        "def-safe-1117",
+        category="defender_action",
+        source="defender",
+        source_event_id=1117,
+        timestamp=_ts(3),
+        pid=200,
+        details={
+            "detection_id": "det-safe-1",
+            "threat_id": "17463",
+            "threat_name": "Tool:Win32/EICAR_Test_File",
+            "action": "Quarantine",
+            "process_start_utc": "2026-10-25T21:52:00.000Z",
+        },
+        raw="<Event>action</Event>",
+    )
+    cfg = _event(
+        "def-safe-5007",
+        category="defender_config_change",
+        source="defender",
+        source_event_id=5007,
+        timestamp=_ts(5),
+        details={
+            "new_value": r"HKLM\SOFTWARE\Microsoft\Windows Defender\Threats\ThreatIDDefaultAction\17463 = 0x6",
+            "setting": r"HKLM\SOFTWARE\Microsoft\Windows Defender\Threats\ThreatIDDefaultAction\17463",
+            "setting_value": "0x6",
+        },
+        raw="<Event>config</Event>",
+    )
+
+    with SQLiteStore() as store:
+        store.add_many([parent, process, detection, action, cfg])
+        report = run_detection_playbook(Query(store), detection)
+
+    assert report.process_lineage == (r"C:\Windows\explorer.exe", r"C:\Tools\tool.exe")
+    summary_blob = "\n".join(entry.summary for entry in report.entries)
+    lineage_blob = "\n".join(report.process_lineage)
+
+    rendered = render_report(report)
+    lines = rendered.splitlines()
+    lineage_start = lines.index("Process lineage") + 1
+    timeline_start = lines.index("Timeline") + 1
+    caveats_start = lines.index("Limits and caveats")
+    rendered_lineage = "\n".join(lines[lineage_start : timeline_start - 1])
+    rendered_timeline = "\n".join(lines[timeline_start:caveats_start])
+
+    banned_words = ["malicious", "attack", "overrode", "overrid", "allowed", "virus", "infected"]
+    for word in banned_words:
+        assert word not in summary_blob.lower()
+        assert word not in lineage_blob.lower()
+        assert word not in rendered_lineage.lower()
+        assert word not in rendered_timeline.lower()
+
+    assert "<event" not in rendered.lower()
 
 
 def test_run_detection_playbook_non_defender_event_raises() -> None:

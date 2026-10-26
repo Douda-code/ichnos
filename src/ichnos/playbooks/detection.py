@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal
+from urllib.parse import urlsplit
 
 from ichnos.query.api import Query
 from ichnos.schema.event import Event
@@ -61,6 +62,32 @@ def run_detection_playbook(query: Query, detection: Event) -> Report:
     for ev in chain.config_changes:
         add_entry(ev)
 
+    evidence_count = 0
+    evidence_host = _download_host(detection)
+    if chain.detection_events and evidence_host:
+        first_detection = chain.detection_events[0]
+        download_start = first_detection.timestamp - timedelta(seconds=60)
+        # Store windows are [start, end), so add 1 microsecond to include first_detection.
+        download_end = first_detection.timestamp + timedelta(microseconds=1)
+
+        dns_events = query.events_in_window(download_start, download_end, category="dns_query")
+        for ev in dns_events:
+            query_name = (ev.details.get("QueryName") or ev.details.get("query_name") or "").strip().lower()
+            if query_name == evidence_host:
+                add_entry(_download_evidence_entry(ev))
+                evidence_count += 1
+
+        net_events = query.events_in_window(download_start, download_end, category="network_connect")
+        for ev in net_events:
+            destination = (
+                ev.details.get("DestinationHostname")
+                or ev.details.get("destination_hostname")
+                or ""
+            ).strip().lower()
+            if evidence_host in destination:
+                add_entry(_download_evidence_entry(ev))
+                evidence_count += 1
+
     if chain.detection_events:
         file_path = detection.details.get("file_path")
         if file_path:
@@ -75,6 +102,9 @@ def run_detection_playbook(query: Query, detection: Event) -> Report:
             for ev in file_streams:
                 if ev.details.get("target_file") == file_path:
                     add_entry(ev)
+
+    if evidence_host and evidence_count == 0:
+        caveats.append("No DNS or network event for the download host was recorded.")
 
     ordered_entries = tuple(
         sorted(
@@ -171,43 +201,83 @@ def _entry_from_event(event: Event) -> TimelineEntry:
     )
 
 
+def _download_evidence_entry(event: Event) -> Event:
+    evidence = dict(event.details)
+    evidence["download_evidence_note"] = "true"
+    return Event(
+        event_id=event.event_id,
+        timestamp=event.timestamp,
+        host=event.host,
+        source=event.source,
+        source_event_id=event.source_event_id,
+        category=event.category,
+        process_guid=event.process_guid,
+        pid=event.pid,
+        image=event.image,
+        command_line=event.command_line,
+        user=event.user,
+        parent_guid=event.parent_guid,
+        parent_image=event.parent_image,
+        file_hash=event.file_hash,
+        details=evidence,
+        raw=event.raw,
+    )
+
+
 def _summary_for(event: Event) -> str:
-    if event.category in {"defender_detection", "defender_action"}:
-        threat = event.details.get("threat_name") or "(unknown threat)"
-        action = event.details.get("action") or "(none)"
-        return f"Defender detected {threat} (action: {action})"
+    if event.category == "defender_detection":
+        threat = _clean_field(event.details.get("threat_name") or "(unknown threat)")
+        severity = _clean_field(event.details.get("severity") or "(unknown)")
+        return f"Defender detected {threat} (severity: {severity})"
+
+    if event.category == "defender_action":
+        threat = _clean_field(event.details.get("threat_name") or "(unknown threat)")
+        action = _clean_field(event.details.get("action") or "(none)")
+        if action.lower() == "not applicable":
+            return f"Defender took action on {threat}"
+        return f"Defender took action on {threat}: {action}"
 
     if event.category == "process_create":
-        image = event.image or "(unknown image)"
+        image = _clean_field(event.image or "(unknown image)")
         pid = "?" if event.pid is None else str(event.pid)
-        parent = event.parent_image or "(unknown parent)"
-        cmd = event.command_line or ""
+        parent = _clean_field(event.parent_image or "(unknown parent)")
+        cmd = _clean_field(event.command_line or "", max_len=120)
         if cmd:
             return f"Process started: {image} (pid {pid}, parent {parent}, cmd {cmd})"
         return f"Process started: {image} (pid {pid}, parent {parent})"
 
     if event.category == "defender_config_change":
-        setting = event.details.get("setting") or event.details.get("new_value") or "(unknown setting)"
-        setting_value = event.details.get("setting_value")
+        setting = _clean_field(event.details.get("setting") or event.details.get("new_value") or "(unknown setting)")
+        setting_value = _clean_field(event.details.get("setting_value") or "")
         if setting_value:
             return f"Defender setting changed: {setting} = {setting_value}"
         return f"Defender setting changed: {setting}"
 
     if event.category == "file_stream":
-        target = event.details.get("target_file") or "(unknown file)"
+        target = _clean_field(event.details.get("target_file") or "(unknown file)")
         return f"File stream observed: {target}"
 
+    if event.category == "dns_query":
+        host = _clean_field(event.details.get("QueryName") or event.details.get("query_name") or "(unknown host)")
+        base = f"DNS query recorded: {host}"
+        if event.details.get("download_evidence_note") == "true":
+            return f"{base} (matched by host name and time, not by process)"
+        return base
+
     if event.category == "network_connect":
-        host = event.details.get("DestinationHostname") or event.details.get("destination_hostname") or "(unknown host)"
-        port = event.details.get("DestinationPort") or event.details.get("destination_port") or "(unknown port)"
-        return f"Network connect recorded: {host}:{port}"
+        host = _clean_field(event.details.get("DestinationHostname") or event.details.get("destination_hostname") or "(unknown host)")
+        port = _clean_field(event.details.get("DestinationPort") or event.details.get("destination_port") or "(unknown port)")
+        base = f"Network connect recorded: {host}:{port}"
+        if event.details.get("download_evidence_note") == "true":
+            return f"{base} (matched by host name and time, not by process)"
+        return base
 
     if event.category == "registry_set":
-        target = event.details.get("target_object") or "(unknown target)"
+        target = _clean_field(event.details.get("target_object") or "(unknown target)")
         return f"Registry value set: {target}"
 
     if event.category == "file_create":
-        target = event.details.get("TargetFilename") or event.details.get("target_file") or "(unknown file)"
+        target = _clean_field(event.details.get("TargetFilename") or event.details.get("target_file") or "(unknown file)")
         return f"File created: {target}"
 
     return f"Recorded event: {event.category}"
@@ -221,3 +291,22 @@ def _clean(text: str) -> str:
     if len(normalized) <= 300:
         return normalized
     return normalized[:297] + "..."
+
+
+def _clean_field(text: str, max_len: int = 300) -> str:
+    cleaned = _clean(text)
+    if len(cleaned) <= max_len:
+        return cleaned
+    if max_len <= 3:
+        return cleaned[:max_len]
+    return cleaned[: max_len - 3] + "..."
+
+
+def _download_host(detection: Event) -> str | None:
+    source_url = (detection.details.get("source_url") or "").strip()
+    if not source_url:
+        return None
+    parsed = urlsplit(source_url)
+    if not parsed.hostname:
+        return None
+    return parsed.hostname.lower()
