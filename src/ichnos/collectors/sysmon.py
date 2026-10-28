@@ -154,6 +154,9 @@ def parse_sysmon_xml(xml: str) -> Event | None:
 
     time_created = system.find(f"{_T}TimeCreated")
     system_time = time_created.get("SystemTime") if time_created is not None else None
+    if not system_time:
+        raise ValueError("missing TimeCreated/@SystemTime")
+    unique_time = re.sub(r"[^A-Za-z0-9]", "", system_time)
     if system_time:
         try:
             logged_at = _parse_system_time(system_time)
@@ -175,7 +178,7 @@ def parse_sysmon_xml(xml: str) -> Event | None:
         details["timestamp_source"] = "sysmon_utc_time"
 
     return Event(
-        event_id=f"sysmon:{computer}:{record_id}",
+        event_id=f"sysmon:{computer}:{record_id}:{unique_time}",
         timestamp=timestamp,
         host=computer,
         source="sysmon",

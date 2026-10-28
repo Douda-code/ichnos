@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import subprocess
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -71,6 +72,7 @@ def parse_defender_xml(xml: str) -> Event | None:
     system_time = time_created.get("SystemTime")
     if not system_time:
         raise ValueError("missing TimeCreated/@SystemTime")
+    unique_time = re.sub(r"[^A-Za-z0-9]", "", system_time)
     timestamp = _parse_defender_system_time(system_time)
 
     fields = _event_data_fields(root)
@@ -94,7 +96,7 @@ def parse_defender_xml(xml: str) -> Event | None:
         for key, value in _parse_5007_details(fields).items():
             details[key] = value
         return Event(
-            event_id=f"defender:{computer}:{record_id}",
+            event_id=f"defender:{computer}:{record_id}:{unique_time}",
             timestamp=timestamp,
             host=computer,
             source="defender",
@@ -109,7 +111,7 @@ def parse_defender_xml(xml: str) -> Event | None:
         )
 
     return Event(
-        event_id=f"defender:{computer}:{record_id}",
+        event_id=f"defender:{computer}:{record_id}:{unique_time}",
         timestamp=timestamp,
         host=computer,
         source="defender",

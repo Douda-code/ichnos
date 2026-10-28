@@ -11,6 +11,8 @@ _NS = 'xmlns="http://schemas.microsoft.com/win/2004/08/events/event"'
 
 
 def _wrap(event_id: int, record_id: int, body: str, system_time: str | None = None) -> str:
+        if system_time is None:
+            system_time = "2026-10-22T20:42:04.9210000Z"
         time_created = (
                 f'    <TimeCreated SystemTime="{system_time}" />\n' if system_time is not None else ""
         )
@@ -55,7 +57,7 @@ def test_event1_process_create_full_mapping() -> None:
     xml = _wrap(1, 1001, body)
     ev = parse_sysmon_xml(xml)
     assert ev is not None
-    assert ev.event_id == "sysmon:HOST1:1001"
+    assert ev.event_id == "sysmon:HOST1:1001:20261022T2042049210000Z"
     assert ev.category == "process_create"
     assert ev.source == "sysmon"
     assert ev.source_event_id == 1
@@ -373,18 +375,21 @@ def test_malformed_xml_and_missing_utctime_raise() -> None:
         parse_sysmon_xml(_wrap(1, 1, body))
 
 
-def test_event_id_is_deterministic() -> None:
+def test_event_id_is_deterministic_and_distinguishes_reused_record_id() -> None:
     body = "\n".join(
         [
             _data("UtcTime", "2026-10-22 20:42:04.921"),
             _data("ProcessGuid", "{p}"),
         ]
     )
-    xml = _wrap(1, 555, body)
+    xml = _wrap(1, 555, body, "2026-10-25T21:52:15.9370530Z")
     a = parse_sysmon_xml(xml)
     b = parse_sysmon_xml(xml)
+    c = parse_sysmon_xml(_wrap(1, 555, body, "2026-10-25T21:52:16.9370530Z"))
     assert a is not None and b is not None
-    assert a.event_id == b.event_id == "sysmon:HOST1:555"
+    assert c is not None
+    assert a.event_id == b.event_id == "sysmon:HOST1:555:20261025T2152159370530Z"
+    assert c.event_id != a.event_id
 
 
 def test_timestamp_utc_aware_with_milliseconds() -> None:
@@ -452,18 +457,19 @@ def test_small_utctime_skew_keeps_sysmon_utc_time() -> None:
     assert "sysmon_utc_time" not in ev.details
 
 
-def test_missing_system_time_does_not_raise_and_uses_sysmon_utc_time() -> None:
+def test_missing_system_time_raises() -> None:
     body = "\n".join(
         [
             _data("UtcTime", "2026-10-22 21:00:00.000"),
             _data("ProcessGuid", "{p}"),
         ]
     )
-    ev = parse_sysmon_xml(_wrap(1, 3003, body))
-    assert ev is not None
-    assert ev.timestamp.isoformat(timespec="milliseconds") == "2026-10-22T21:00:00.000+00:00"
-    assert ev.details["timestamp_source"] == "sysmon_utc_time"
-    assert "logged_at_utc" not in ev.details
+    xml = _wrap(1, 3003, body).replace(
+        '    <TimeCreated SystemTime="2026-10-22T20:42:04.9210000Z" />\n',
+        "",
+    )
+    with pytest.raises(ValueError, match="SystemTime"):
+        parse_sysmon_xml(xml)
 
 
 def test_command_line_preserves_non_ascii() -> None:
@@ -493,7 +499,7 @@ def test_read_sysmon_events_read_result_and_subprocess_encoding() -> None:
         run.return_value = MagicMock(returncode=0, stdout=stdout, stderr="")
         result = read_sysmon_events(3, encoding="utf-8")
     assert len(result.events) == 1
-    assert result.events[0].event_id == "sysmon:HOST1:1"
+    assert result.events[0].event_id == "sysmon:HOST1:1:20261022T2042049210000Z"
     assert result.unsupported == 1
     assert len(result.malformed) == 1
     assert "malformed" in result.malformed[0].lower()

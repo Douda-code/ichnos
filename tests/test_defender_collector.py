@@ -62,7 +62,7 @@ def test_defender_event1116_parse_full_mapping() -> None:
     )
     ev = parse_defender_xml(_wrap(1116, 42, body))
     assert ev is not None
-    assert ev.event_id == "defender:HOST1:42"
+    assert ev.event_id == "defender:HOST1:42:20261025T2152159370530Z"
     assert ev.category == "defender_detection"
     assert ev.source == "defender"
     assert ev.source_event_id == 1116
@@ -217,7 +217,7 @@ def test_defender_event5007_parses_config_change() -> None:
     ev = parse_defender_xml(_wrap(5007, 5001, body))
     assert ev is not None
     assert ev.category == "defender_config_change"
-    assert ev.event_id == "defender:HOST1:5001"
+    assert ev.event_id == "defender:HOST1:5001:20261025T2152159370530Z"
     assert ev.source == "defender"
     assert ev.pid is None
     assert ev.user is None
