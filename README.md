@@ -40,3 +40,7 @@ from ichnos.store import SQLiteStore
 ## Notes
 
 This project uses a `src` layout, so installing the package is the recommended way to make `import ichnos` work reliably.
+
+## Project plan
+
+See [docs/plan.md](docs/plan.md) for the master plan and roadmap.

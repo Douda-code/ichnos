@@ -33,3 +33,7 @@
 - VERIFIED (code: `src/ichnos/store/sqlite_store.py`): `INSERT OR IGNORE` can suppress any SQLite constraint failure, not just duplicate primary keys; inspect the reported duplicate count accordingly.
 - VERIFIED (code: `src/ichnos/collectors/sysmon.py`, `src/ichnos/collectors/defender.py`): collector output retains raw XML, which can contain sensitive data. The playbook avoids printing raw XML, but the database is not protected by a hash chain or encryption.
 - TODO (author): add any further limitations established by current lab runs.
+
+## Master plan
+
+See [plan.md](plan.md) for the product scope, architecture, safeguards, and roadmap.
