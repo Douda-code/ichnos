@@ -16,3 +16,13 @@
 - The query layer is still a thin retrieval interface. It does not decide intent or produce conclusions.
 - The absence of evidence is not the same as evidence of absence; coverage gaps must be explicitly reported.
 - For long-running investigations, every result should include a provenance trail back to the exact event IDs used.
+
+## Updated needs
+
+- TODO (author): implement `coverage_gaps(start, end)` that reports `sensor_health` events, the active Sysmon config hash, and the oldest available record for the collection run. “Nothing found” results should carry this coverage context.
+- VERIFIED (code: `src/ichnos/playbooks/detection.py`): the deterministic detection playbook is an implemented baseline. TODO (author): compare an AI investigator against it on scripted scenarios and keep an answer key for each scenario.
+- VERIFIED (code: `src/ichnos/playbooks/detection.py`): network groups match by program filename and time and are labeled as not matching a process instance. This is weaker attribution than joining by process GUID.
+- TODO (author): deduplicate evidence before counting repeated activity; two distinct event records can represent the same observed activity.
+- TODO (author): treat `Image` equal to `<unknown process>` as missing identity, not as an image path. This normalization is not implemented.
+- TODO (author): suggested order of work: browser-history collector (retroactive download URLs); Security/System log-clear collectors; Sysmon ID 4; process terminate (ID 5); persistence snapshots (startup entries, services, scheduled tasks); then live inspection tools.
+- TODO (author): track event-schema, Sysmon, and Defender versions and detect format drift; warn when malformed-event or missing-field shares rise.

@@ -85,3 +85,12 @@ This document describes the supported Sysmon IDs as implemented in `src/ichnos/c
 
 - IDs 2, 4, 5, 8, 10, 14, and other Sysmon event IDs not in the `parse_sysmon_xml` category map.
 - The project does not yet implement a larger classifier or coverage-gap report for missing Sysmon data.
+
+## Current parser and identity notes
+
+- VERIFIED (code: `src/ichnos/collectors/sysmon.py`): the complete current category map is 1 `process_create`, 3 `network_connect`, 11 `file_create`, 12 `registry_change`, 13 `registry_set`, 15 `file_stream`, 22 `dns_query`, and 255 `sensor_health`.
+- VERIFIED (code: `src/ichnos/collectors/sysmon.py`): `event_id` has the form `sysmon:<Computer>:<EventRecordID>:<sanitised SystemTime>`. The collector removes all non-alphanumeric characters from the raw `TimeCreated/@SystemTime` value. The same raw event yields the same ID; a repeated record number with a different log time yields a different ID.
+- VERIFIED (code: `src/ichnos/collectors/sysmon.py`): parser `Event.timestamp` normally uses event-data `UtcTime`. When parsed log `SystemTime` differs by more than 30 seconds, it uses log time instead. `details["logged_at_utc"]` is the parsed log timestamp; on a large skew, `details["sysmon_utc_time"]` retains original event-data time, `details["clock_skew_seconds"]` contains rounded skew text, and `details["timestamp_source"]` is `log_time`. Otherwise `timestamp_source` is `sysmon_utc_time`.
+- VERIFIED (code: `src/ichnos/collectors/sysmon.py`): event 1 may add `MD5` and `IMPHASH`; event 15 may add `target_file`, `stream_name`, `stream_sha256`, `zone_id`, `referrer_url`, `host_url`, and `host_url_query_stripped`; events 12/13 use `event_type`, `target_object`, and optional `rule_name`; event 13 uses `value_data` and `value_data_truncated`; event 255 uses `sysmon_error_id` and `description`. These keys are conditional on source fields being present.
+- VERIFIED (data): IDs 2, 4, 5, 8, 10, 14, 16, and 23 were seen in the lab but are “seen, not parsed” by this collector. The parser also treats other IDs outside its map as unsupported.
+- UNVERIFIED: existing entries in this file marked as supported remain the parser's supported list; verify configuration-specific fields against representative records when the Sysmon schema or config changes.

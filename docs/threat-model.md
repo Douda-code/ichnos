@@ -19,3 +19,19 @@
 
 - Primary risk: the collector sees privileged Windows log data and writes it to a local database.
 - Design goal: keep evidence local, preserve raw XML, and ensure later analysis cites the exact event IDs that support every conclusion.
+
+## Coverage, integrity, and reporting (round 2)
+
+- VERIFIED (data): the Sysmon event log is circular in the lab and was configured with a 64 MB cap; evidence expires as the log wraps. VERIFIED (data): event inclusion depends on the Sysmon config, and the driver can drop events under queue pressure. “No event” can mean no rule matched or evidence expired; it does not establish that the action did not occur.
+- PLANNED: store the active Sysmon configuration hash and oldest available record with each collection run, and warn when the configuration hash changes.
+- IMPLEMENTED (code: `src/ichnos/collectors/sysmon.py`): when `UtcTime` and log `TimeCreated` differ by more than 30 seconds, use log time for `Event.timestamp` and retain both clock values plus skew details. VERIFIED (data): large clock offsets were observed in DNS and network events; their cause remains UNEXPLAINED.
+- IMPLEMENTED (code: `src/ichnos/collectors/sysmon.py`, `src/ichnos/collectors/defender.py`): event IDs include host, record ID, and sanitized log time. VERIFIED (data): event record counters repeated after snapshot reverts.
+- VERIFIED (doc: https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-1102): Security event 1102 records that the audit log was cleared and includes the account fields.
+- VERIFIED (doc: https://car.mitre.org/analytics/CAR-2016-04-002/): the System log clear event is ID 104; the analysis also describes stopping the Event Log service and deleting `.evtx` files as ways to remove logs. Absence of a clear event is not proof no clearing occurred.
+- VERIFIED (doc: https://learn.microsoft.com/en-us/sysinternals/downloads/sysmon): Sysmon event ID 4 reports service state changes (start/stop).
+- PLANNED: collect Security 1102, System 104, and Sysmon 4, and detect EventRecordID gaps. The collectors currently do not parse these event IDs.
+- VERIFIED (data): a Defender 5007 setting change has no user or process in the parsed event and is not by itself proof of tampering; the same allow action can be benign or hostile depending on context.
+- VERIFIED (data): Chromium browser lookups may not appear as Sysmon ID 22 events. VERIFIED (data): network activity may be attributed only by program name and time, and a short-lived event may have `Image` `<unknown process>`.
+- IMPLEMENTED (code: `src/ichnos/playbooks/detection.py`): report strings pass through `_clean`, which replaces control characters, collapses whitespace, and caps text at 300 characters (or a lower field-specific cap). Timeline entries do not print raw XML. The tests include a forbidden-word guard.
+- VERIFIED (code: `src/ichnos/collectors/sysmon.py`, `src/ichnos/collectors/defender.py`): raw XML is retained and can contain sensitive values. ID 15 URL fields and Defender `source_url` have query/fragment removed from parsed details; raw XML remains unredacted.
+- VERIFIED (code: `src/ichnos/collectors/sysmon.py`, `src/ichnos/store/sqlite_store.py`): evidence is unavailable to Ichnos when a collector does not read it; local database access can permit edits. Hash chaining and encryption are not implemented.

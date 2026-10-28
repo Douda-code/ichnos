@@ -12,3 +12,10 @@
 ## Later work
 
 - This file is for future implementation work only; nothing here is built yet.
+
+## Collection configuration needs
+
+- VERIFIED (data): the stock Sysmon config used in the lab missed browser network activity. “Log everything” produced about 35 network events in one minute of browsing and queue overflow occurred during lab setup. TODO (author): ship a reviewed, version-pinned Ichnos config, likely including browsers and programs in user-writable folders. UNVERIFIED: the exact rule set; test it in the lab.
+- TODO (author): record the active Sysmon config hash with every collection run.
+- VERIFIED (data): the lab Sysmon log used a 64 MB circular cap. TODO (author): set the log size deliberately and document the time span it covers.
+- TODO (author): enable and document PowerShell script-block logging and audit policies needed by future PowerShell and Security-log collectors.
