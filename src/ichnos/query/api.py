@@ -132,31 +132,38 @@ class Query:
             raise ValueError("detection must be a defender detection or action event")
 
         detection_id = detection.details.get("detection_id")
-        if detection_id is None:
-            raise ValueError("detection is missing detection_id")
-
-        window_start = detection.timestamp - timedelta(hours=1)
-        window_end = detection.timestamp + timedelta(hours=1)
         siblings: list[Event] = []
         seen_event_ids: set[str] = set()
-        for category in ("defender_detection", "defender_action"):
-            for ev in self.events_in_window(window_start, window_end, category=category):
-                if ev.details.get("detection_id") != detection_id:
-                    continue
-                if ev.event_id in seen_event_ids:
-                    continue
-                seen_event_ids.add(ev.event_id)
-                siblings.append(ev)
+        if detection_id is None:
+            siblings.append(detection)
+        else:
+            window_start = detection.timestamp - timedelta(hours=1)
+            window_end = detection.timestamp + timedelta(hours=1)
+            for category in ("defender_detection", "defender_action"):
+                for ev in self.events_in_window(window_start, window_end, category=category):
+                    if ev.details.get("detection_id") != detection_id:
+                        continue
+                    if ev.event_id in seen_event_ids:
+                        continue
+                    seen_event_ids.add(ev.event_id)
+                    siblings.append(ev)
         siblings.sort(key=lambda ev: ev.timestamp)
 
-        process = self.process_for_detection(detection)
+        process_detection = next(
+            (
+                ev for ev in siblings
+                if ev.pid is not None and ev.details.get("process_start_utc")
+            ),
+            None,
+        )
+        process = self.process_for_detection(process_detection) if process_detection else None
         process_events: tuple[Event, ...] = ()
         if process is not None and process.process_guid is not None:
             events = self.events_for_process(process.process_guid)
             process_events = tuple(events[:500])
 
         if not siblings:
-            siblings = (detection,)
+            siblings = [detection]
         chain_start = min(ev.timestamp for ev in siblings)
         chain_end = max(ev.timestamp for ev in siblings)
 
@@ -181,7 +188,7 @@ class Query:
 
         caveats: list[str] = []
         if process is None:
-            caveats.append("No Sysmon process matched this detection (pid and start time).")
+            caveats.append("No Sysmon process matched this detection.")
         if coverage_gaps:
             caveats.append("Sysmon reported dropped events near this time; the evidence may be incomplete.")
         if config_changes:

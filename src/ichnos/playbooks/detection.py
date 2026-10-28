@@ -62,31 +62,44 @@ def run_detection_playbook(query: Query, detection: Event) -> Report:
     for ev in chain.config_changes:
         add_entry(ev)
 
-    evidence_count = 0
+    dns_evidence_count = 0
+    network_groups: list[TimelineEntry] = []
     evidence_host = _download_host(detection)
-    if chain.detection_events and evidence_host:
+    if chain.detection_events:
         first_detection = chain.detection_events[0]
-        download_start = first_detection.timestamp - timedelta(seconds=60)
-        # Store windows are [start, end), so add 1 microsecond to include first_detection.
-        download_end = first_detection.timestamp + timedelta(microseconds=1)
+        evidence_start = first_detection.timestamp - timedelta(seconds=120)
+        # Store windows are [start, end); extend by one microsecond to include +30s.
+        evidence_end = first_detection.timestamp + timedelta(seconds=30, microseconds=1)
 
-        dns_events = query.events_in_window(download_start, download_end, category="dns_query")
-        for ev in dns_events:
-            query_name = (ev.details.get("QueryName") or ev.details.get("query_name") or "").strip().lower()
-            if query_name == evidence_host:
-                add_entry(_download_evidence_entry(ev))
-                evidence_count += 1
+        if evidence_host:
+            dns_events = query.events_in_window(evidence_start, evidence_end, category="dns_query")
+            for ev in dns_events:
+                query_name = (ev.details.get("QueryName") or ev.details.get("query_name") or "").strip().lower()
+                if query_name == evidence_host:
+                    add_entry(_download_evidence_entry(ev))
+                    dns_evidence_count += 1
 
-        net_events = query.events_in_window(download_start, download_end, category="network_connect")
-        for ev in net_events:
-            destination = (
-                ev.details.get("DestinationHostname")
-                or ev.details.get("destination_hostname")
-                or ""
-            ).strip().lower()
-            if evidence_host in destination:
-                add_entry(_download_evidence_entry(ev))
-                evidence_count += 1
+        process_names = {
+            _image_file_name(value).casefold()
+            for value in (
+                chain.process.image if chain.process is not None else None,
+                chain.process.parent_image if chain.process is not None else None,
+            )
+            if value and _image_file_name(value)
+        }
+        if process_names:
+            net_events = query.events_in_window(
+                evidence_start,
+                evidence_end,
+                category="network_connect",
+            )
+            matched = [
+                ev for ev in net_events
+                if ev.image
+                and _image_file_name(ev.image).casefold() in process_names
+            ]
+            network_groups = _network_activity_entries(matched)
+            entries.extend(network_groups)
 
     if chain.detection_events:
         file_path = detection.details.get("file_path")
@@ -103,8 +116,15 @@ def run_detection_playbook(query: Query, detection: Event) -> Report:
                 if ev.details.get("target_file") == file_path:
                     add_entry(ev)
 
-    if evidence_host and evidence_count == 0:
-        caveats.append("No DNS or network event for the download host was recorded.")
+    if evidence_host and dns_evidence_count == 0:
+        if network_groups:
+            caveats.append(
+                "Connections are listed by destination address. Sysmon does not record which name was looked up, and a browser may resolve names itself, so the download host cannot be confirmed from these."
+            )
+        else:
+            caveats.append(
+                "No network event from this program was recorded in the window (Sysmon only logs connections its configuration matches)."
+            )
 
     ordered_entries = tuple(
         sorted(
@@ -134,6 +154,25 @@ def run_detection_playbook(query: Query, detection: Event) -> Report:
         process_lineage=process_lineage,
         caveats=tuple(dict.fromkeys(caveats)),
     )
+
+
+def run_detection_playbooks(query: Query, start: datetime, end: datetime) -> list[Report]:
+    detections = query.events_in_window(start, end, category="defender_detection")
+    grouped: dict[str, list[Event]] = {}
+    ungrouped: list[Event] = []
+    for event in detections:
+        detection_id = event.details.get("detection_id")
+        if detection_id is None:
+            ungrouped.append(event)
+        else:
+            grouped.setdefault(str(detection_id), []).append(event)
+
+    groups = list(grouped.values()) + [[event] for event in ungrouped]
+    groups.sort(key=lambda group: (min(event.timestamp for event in group), group[0].event_id))
+    return [
+        run_detection_playbook(query, min(group, key=lambda event: (event.timestamp, event.event_id)))
+        for group in groups
+    ]
 
 
 def render_report(report: Report) -> str:
@@ -222,6 +261,53 @@ def _download_evidence_entry(event: Event) -> Event:
         details=evidence,
         raw=event.raw,
     )
+
+
+def _image_file_name(image: str) -> str:
+    return image.replace("/", "\\").rsplit("\\", 1)[-1]
+
+
+def _network_activity_entries(events: list[Event]) -> list[TimelineEntry]:
+    groups: dict[tuple[str, str, str], list[Event]] = {}
+    for event in events:
+        image_name = _image_file_name(event.image or "")
+        destination_ip = (
+            event.details.get("DestinationIp")
+            or event.details.get("destination_ip")
+            or "(unknown ip)"
+        )
+        destination_port = (
+            event.details.get("DestinationPort")
+            or event.details.get("destination_port")
+            or "(unknown port)"
+        )
+        group_key = (image_name.casefold(), destination_ip, destination_port)
+        groups.setdefault(group_key, []).append(event)
+
+    ranked = sorted(
+        groups.items(),
+        key=lambda item: (-len(item[1]), min(event.timestamp for event in item[1])),
+    )[:15]
+    entries: list[TimelineEntry] = []
+    for (_, destination_ip, destination_port), group in ranked:
+        ordered = sorted(group, key=lambda event: (event.timestamp, event.event_id))
+        first, last = ordered[0], ordered[-1]
+        image_name = _image_file_name(first.image or "")
+        summary = (
+            f"Network: {_clean(image_name)} connected to {_clean(destination_ip)}:{_clean(destination_port)} "
+            f"({len(ordered)} times, {first.timestamp.strftime('%H:%M:%S')} to {last.timestamp.strftime('%H:%M:%S')}) "
+            "(matched by program name and time, not by process instance)"
+        )
+        entries.append(
+            TimelineEntry(
+                timestamp=first.timestamp,
+                source="sysmon",
+                kind="network_activity",
+                summary=_clean(summary),
+                event_id=first.event_id,
+            )
+        )
+    return entries
 
 
 def _summary_for(event: Event) -> str:

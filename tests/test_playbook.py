@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from ichnos.playbooks.detection import render_report, run_detection_playbook
+from ichnos.playbooks.detection import render_report, run_detection_playbook, run_detection_playbooks
 from ichnos.query import Query
 from ichnos.schema.event import Event
 from ichnos.store import SQLiteStore
@@ -203,6 +203,64 @@ def test_playbook_no_matching_process_has_caveat_and_empty_lineage() -> None:
 
     assert report.process_lineage == ()
     assert "No Sysmon process matched this detection." in report.caveats
+    assert report.caveats.count("No Sysmon process matched this detection.") == 1
+
+
+def test_run_detection_playbooks_groups_siblings_and_uses_process_bearing_sibling() -> None:
+    first = _event(
+        "def-group-first", category="defender_detection", source="defender", source_event_id=1116,
+        timestamp=_ts(0), details={"detection_id": "group-one", "file_path": r"C:\Downloads\eicar.com"},
+    )
+    second = _event(
+        "def-group-second", category="defender_detection", source="defender", source_event_id=1116,
+        timestamp=_ts(1), pid=321,
+        details={"detection_id": "group-one", "source_url": "https://example.test/eicar.com",
+                 "process_start_utc": "2026-10-25T21:52:00.000Z"},
+    )
+    process = _event(
+        "sys-group-process", category="process_create", source="sysmon", source_event_id=1,
+        timestamp=_ts(0), process_guid="{group}", pid=321, image=r"C:\Browser\browser.exe",
+    )
+    with SQLiteStore() as store:
+        store.add_many([first, second, process])
+        reports = run_detection_playbooks(Query(store), _ts(-1), _ts(5))
+
+    assert len(reports) == 1
+    assert reports[0].title == "Detection report: group-one"
+    assert "C:\\Browser\\browser.exe" in reports[0].process_lineage
+    assert {entry.event_id for entry in reports[0].entries} >= {"def-group-first", "def-group-second"}
+
+
+def test_run_detection_playbooks_returns_one_report_per_detection_id() -> None:
+    detections = [
+        _event(
+            f"def-distinct-{name}", category="defender_detection", source="defender", source_event_id=1116,
+            timestamp=_ts(offset), details={"detection_id": name},
+        )
+        for name, offset in (("incident-a", 0), ("incident-b", 2))
+    ]
+    with SQLiteStore() as store:
+        store.add_many(detections)
+        reports = run_detection_playbooks(Query(store), _ts(-1), _ts(5))
+
+    assert [report.title for report in reports] == [
+        "Detection report: incident-a",
+        "Detection report: incident-b",
+    ]
+
+
+def test_run_detection_playbooks_keeps_events_without_detection_id_separate() -> None:
+    detections = [
+        _event(f"def-no-id-{i}", category="defender_detection", source="defender", source_event_id=1116,
+               timestamp=_ts(i), details={})
+        for i in range(2)
+    ]
+    with SQLiteStore() as store:
+        store.add_many(detections)
+        reports = run_detection_playbooks(Query(store), _ts(-1), _ts(5))
+
+    assert len(reports) == 2
+    assert [entry.event_id for report in reports for entry in report.entries] == ["def-no-id-0", "def-no-id-1"]
 
 
 def test_playbook_fixed_caveats_always_present() -> None:
@@ -381,7 +439,106 @@ def test_download_evidence_none_found_adds_caveat() -> None:
         store.add(detection)
         report = run_detection_playbook(Query(store), detection)
 
-    assert "No DNS or network event for the download host was recorded." in report.caveats
+    assert (
+        "No network event from this program was recorded in the window (Sysmon only logs connections its configuration matches)."
+        in report.caveats
+    )
+
+
+def test_download_network_activity_groups_program_matches_and_ignores_outside_events() -> None:
+    process = _event(
+        "sys-browser",
+        category="process_create",
+        source="sysmon",
+        source_event_id=1,
+        timestamp=_ts(0),
+        process_guid="{browser}",
+        parent_guid="{parent}",
+        parent_image=r"C:\Program Files\Browser\BrowserShell.EXE",
+        pid=123,
+        image=r"C:\Program Files\Browser\browser.exe",
+    )
+    detection = _event(
+        "def-browser",
+        category="defender_detection",
+        source="defender",
+        source_event_id=1116,
+        timestamp=_ts(0),
+        pid=123,
+        details={
+            "detection_id": "det-browser",
+            "source_url": "https://download.example/file.exe",
+            "process_start_utc": "2026-10-25T21:52:00.000Z",
+        },
+    )
+    events = [
+        _event("net-a", category="network_connect", source="sysmon", source_event_id=3,
+               timestamp=_ts(-10), image=r"C:\Other\BROWSER.EXE",
+               details={"DestinationIp": "203.0.113.4", "DestinationPort": "443"}),
+        _event("net-b", category="network_connect", source="sysmon", source_event_id=3,
+               timestamp=_ts(5), image=r"C:\Other\browser.exe",
+               details={"DestinationIp": "203.0.113.4", "DestinationPort": "443"}),
+        _event("net-parent", category="network_connect", source="sysmon", source_event_id=3,
+               timestamp=_ts(8), image=r"C:\Program Files\Browser\browsershell.exe",
+               details={"DestinationIp": "203.0.113.5", "DestinationPort": "8443"}),
+        _event("net-before", category="network_connect", source="sysmon", source_event_id=3,
+               timestamp=_ts(-121), image="browser.exe",
+               details={"DestinationIp": "203.0.113.6", "DestinationPort": "443"}),
+        _event("net-after", category="network_connect", source="sysmon", source_event_id=3,
+               timestamp=_ts(31), image="browser.exe",
+               details={"DestinationIp": "203.0.113.7", "DestinationPort": "443"}),
+        _event("net-other", category="network_connect", source="sysmon", source_event_id=3,
+               timestamp=_ts(1), image="unrelated.exe",
+               details={"DestinationIp": "203.0.113.8", "DestinationPort": "443"}),
+    ]
+    with SQLiteStore() as store:
+        store.add_many([process, detection, *events])
+        report = run_detection_playbook(Query(store), detection)
+
+    network_entries = [entry for entry in report.entries if entry.kind == "network_activity"]
+    assert [(entry.event_id, entry.timestamp) for entry in network_entries] == [
+        ("net-a", _ts(-10)),
+        ("net-parent", _ts(8)),
+    ]
+    assert network_entries[0].summary == (
+        "Network: BROWSER.EXE connected to 203.0.113.4:443 "
+        "(2 times, 21:51:50 to 21:52:05) "
+        "(matched by program name and time, not by process instance)"
+    )
+    assert "Connections are listed by destination address. Sysmon does not record which name was looked up, and a browser may resolve names itself, so the download host cannot be confirmed from these." in report.caveats
+    excluded = {"net-before", "net-after", "net-other", "net-b"}
+    assert not excluded.intersection(entry.event_id for entry in network_entries)
+
+
+def test_download_network_activity_is_capped_at_15_groups() -> None:
+    process = _event(
+        "sys-cap-process", category="process_create", source="sysmon", source_event_id=1,
+        timestamp=_ts(0), process_guid="{cap}", pid=777, image=r"C:\Browser\browser.exe",
+    )
+    detection = _event(
+        "def-cap", category="defender_detection", source="defender", source_event_id=1116,
+        timestamp=_ts(0), pid=777,
+        details={"detection_id": "det-cap", "source_url": "https://download.example/file", "process_start_utc": "2026-10-25T21:52:00.000Z"},
+    )
+    nets = [
+        _event(f"net-cap-{i}", category="network_connect", source="sysmon", source_event_id=3,
+               timestamp=_ts(i), image="browser.exe",
+               details={"DestinationIp": f"198.51.100.{i}", "DestinationPort": "443"})
+        for i in range(16)
+    ]
+    frequent = _event(
+        "net-cap-frequent", category="network_connect", source="sysmon", source_event_id=3,
+        timestamp=_ts(20), image="browser.exe",
+        details={"DestinationIp": "198.51.100.1", "DestinationPort": "443"},
+    )
+    with SQLiteStore() as store:
+        store.add_many([process, detection, *nets, frequent])
+        report = run_detection_playbook(Query(store), detection)
+
+    network_entries = [entry for entry in report.entries if entry.kind == "network_activity"]
+    assert len(network_entries) == 15
+    assert "net-cap-1" in {entry.event_id for entry in network_entries}
+    assert "net-cap-15" not in {entry.event_id for entry in network_entries}
 
 
 def test_download_evidence_ignores_unrelated_host() -> None:

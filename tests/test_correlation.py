@@ -194,6 +194,27 @@ def test_detection_chain_returns_sibling_action_event() -> None:
     assert chain.process == sysproc
 
 
+def test_detection_chain_uses_first_sibling_with_process_identity() -> None:
+    first = _defender_event(
+        "multi-first", category="defender_detection", source_event_id=1116,
+        detection_id="multi", threat_id="1", ts=_ts(0),
+        details={"file_path": r"C:\Downloads\eicar.com"},
+    )
+    second = _defender_event(
+        "multi-second", category="defender_detection", source_event_id=1116,
+        detection_id="multi", threat_id="1", pid=4321,
+        process_start_utc="2026-10-25T21:52:10.000Z", ts=_ts(1),
+        details={"source_url": "https://example.test/eicar.com"},
+    )
+    sysproc = _sysmon_process("multi-process", pid=4321, ts=_ts(0), guid="{multi}")
+    with SQLiteStore() as store:
+        store.add_many([first, second, sysproc])
+        chain = Query(store).detection_chain(first)
+
+    assert chain.process == sysproc
+    assert [event.event_id for event in chain.detection_events] == ["multi-first", "multi-second"]
+
+
 def test_detection_chain_finds_matching_config_change_and_ignores_others() -> None:
     detection = _defender_event(
         "d8",
