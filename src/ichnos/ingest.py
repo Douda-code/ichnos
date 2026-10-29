@@ -1,8 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 from ichnos.collectors.defender import read_defender_events
+from ichnos.collectors.download_tags import read_download_tags
 from ichnos.collectors.sysmon import ReadResult, read_sysmon_events
 from ichnos.store.sqlite_store import SQLiteStore
 
@@ -14,6 +16,10 @@ class IngestReport:
     unsupported: int
     malformed_count: int
     malformed_samples: list[str]
+    scanned: int = 0
+    tagged: int = 0
+    skipped_by_extension: int = 0
+    errors: list[str] = field(default_factory=list)
 
 
 def ingest_sysmon(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
@@ -44,4 +50,21 @@ def ingest_defender(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
         unsupported=result.unsupported,
         malformed_count=len(result.malformed),
         malformed_samples=result.malformed[:5],
+    )
+
+
+def ingest_download_tags(store: SQLiteStore, root: str, **kwargs: Any) -> IngestReport:
+    """Read download tags from a folder and insert deterministic events."""
+    result = read_download_tags(root, **kwargs)
+    inserted, duplicates = store.add_new(result.events)
+    return IngestReport(
+        inserted=inserted,
+        duplicates=duplicates,
+        unsupported=0,
+        malformed_count=0,
+        malformed_samples=[],
+        scanned=result.scanned,
+        tagged=result.tagged,
+        skipped_by_extension=result.skipped_by_extension,
+        errors=result.errors,
     )
