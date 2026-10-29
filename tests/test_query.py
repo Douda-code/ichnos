@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+import pytest
 
 from ichnos.query import Query
 from ichnos.schema.event import Event
@@ -149,3 +151,44 @@ def test_process_end_returns_earliest_termination_for_guid_only() -> None:
         assert query.process_end("{target}") == first_end
         assert query.process_end("{other}") == other_end
         assert query.process_end("{created-only}") is None
+
+
+def test_process_for_log_clear_matches_nearest_prior_pid_start() -> None:
+    clear = Event(
+        event_id="clear",
+        timestamp=_ts(120),
+        host="h",
+        source="windows_eventlog",
+        source_event_id=1102,
+        category="log_cleared",
+        details={"client_pid": "4321", "client_process_start_key": "opaque-key"},
+    )
+    older = _pc("older", "{old}", _ts(1), pid=4321)
+    nearest = _pc("nearest", "{near}", _ts(119), pid=4321)
+    after = _pc("after", "{after}", _ts(121), pid=4321)
+    outside_window = _pc("outside", "{outside}", _ts(0) - timedelta(seconds=1), pid=4321)
+    other_pid = _pc("other-pid", "{other}", _ts(118), pid=9999)
+
+    with SQLiteStore() as store:
+        store.add_many([clear, older, nearest, after, outside_window, other_pid])
+        assert Query(store).process_for_log_clear(clear, before_seconds=120) == nearest
+
+
+def test_process_for_log_clear_rejects_bad_pid_and_wrong_category() -> None:
+    clear = Event(
+        event_id="clear-bad-pid",
+        timestamp=_ts(10),
+        host="h",
+        source="windows_eventlog",
+        source_event_id=104,
+        category="log_cleared",
+        details={"client_pid": "not-an-integer"},
+    )
+    process = _pc("pid", "{p}", _ts(9), pid=123)
+    wrong_category = _pc("not-clear", "{p}", _ts(10))
+    with SQLiteStore() as store:
+        store.add_many([clear, process])
+        query = Query(store)
+        assert query.process_for_log_clear(clear) is None
+        with pytest.raises(ValueError, match="log_cleared"):
+            query.process_for_log_clear(wrong_category)

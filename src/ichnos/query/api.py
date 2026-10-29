@@ -53,6 +53,48 @@ class Query:
             return None
         return min(terminations, key=lambda event: (event.timestamp, event.event_id))
 
+    def process_for_log_clear(
+        self,
+        clear_event: Event,
+        before_seconds: float = 120.0,
+    ) -> Event | None:
+        """Match the clear actor by PID and time, not process identity.
+
+        The clear event carries a process start KEY that cannot be compared with
+        Sysmon times, so this is a pid-and-time match, not an identity match.
+        """
+        if clear_event.category != "log_cleared":
+            raise ValueError("clear_event must be a log_cleared event")
+        raw_pid = clear_event.details.get("client_pid")
+        if isinstance(raw_pid, bool):
+            return None
+        if isinstance(raw_pid, int):
+            client_pid = raw_pid
+        elif isinstance(raw_pid, str):
+            try:
+                client_pid = int(raw_pid.strip())
+            except ValueError:
+                return None
+        else:
+            return None
+
+        window_start = clear_event.timestamp - timedelta(seconds=before_seconds)
+        window_end = clear_event.timestamp + timedelta(microseconds=1)
+        candidates = self.events_in_window(
+            window_start,
+            window_end,
+            category="process_create",
+        )
+        matches = [
+            event
+            for event in candidates
+            if event.pid == client_pid
+            and window_start <= event.timestamp <= clear_event.timestamp
+        ]
+        if not matches:
+            return None
+        return max(matches, key=lambda event: (event.timestamp, event.event_id))
+
     def ancestors(self, process_guid: str, max_depth: int = 20) -> list[Event]:
         seen: set[str] = {process_guid}
         start = self._process_create(process_guid)

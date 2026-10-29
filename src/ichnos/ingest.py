@@ -6,6 +6,7 @@ from typing import Any
 from ichnos.collectors.defender import read_defender_events
 from ichnos.collectors.download_tags import read_download_tags
 from ichnos.collectors.sysmon import ReadResult, read_sysmon_events
+from ichnos.collectors.winlog import read_winlog_events
 from ichnos.store.sqlite_store import SQLiteStore
 
 
@@ -67,4 +68,17 @@ def ingest_download_tags(store: SQLiteStore, root: str, **kwargs: Any) -> Ingest
         tagged=result.tagged,
         skipped_by_extension=result.skipped_by_extension,
         errors=result.errors,
+    )
+
+
+def ingest_winlog(store: SQLiteStore, max_events: int = 500) -> IngestReport:
+    """Ingest narrowly queried Windows log-clear records."""
+    result: ReadResult = read_winlog_events(max_events=max_events)
+    inserted, duplicates = store.add_new(result.events)
+    return IngestReport(
+        inserted=inserted,
+        duplicates=duplicates,
+        unsupported=result.unsupported,
+        malformed_count=len(result.malformed),
+        malformed_samples=result.malformed[:5],
     )
