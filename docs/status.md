@@ -20,9 +20,24 @@
 ## Next steps
 
 - TODO (author): add `coverage_gaps(start, end)` that brings together sensor-health events, the active Sysmon configuration hash, and the oldest available record for each collection run.
-- TODO (author): add collectors for Security/System log clearing, Sysmon service state changes, process termination, browser history, and persistence snapshots; see `stage-needs.md`.
+- TODO (author): add collectors for Security/System log clearing, Sysmon service state changes, process termination, browser history (moved to Phase 2, optional plugin), and persistence snapshots; see `stage-needs.md`.
 - TODO (author): add evidence deduplication before counts, schema/collector-version tracking, and format-drift warnings.
 - TODO (author): evaluate the deterministic playbook against scenario answer keys before comparing an AI investigator with it.
+
+## Next (system-level first)
+
+See the detailed order and “done when” criteria in [docs/plan.md](plan.md), Phase 1.5. The sequence is:
+
+1. Scan Zone.Identifier download tags in the user's Downloads folder.
+2. Parse Sysmon process termination (ID 5) and service state (ID 4).
+3. Collect Security/System log-clear events (1102, 104).
+4. Add an opt-in psutil snapshot for processes, connections with owning PID, listeners and startup entries.
+5. Collect services and scheduled tasks.
+6. Add Security Filtering Platform events 5156/5154 with explicit audit-policy disclosure.
+7. Build pivots and the findings engine.
+8. Build coverage reporting and the hash chain, run a tamper scenario, and add scenarios.
+
+Browser-history parsers are moved to Phase 2 as optional plugins; Chromium family first, pending format verification.
 
 ## Known limitations
 

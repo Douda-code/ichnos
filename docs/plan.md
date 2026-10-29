@@ -64,10 +64,60 @@ Sysmon / Defender logs
 | Sysmon Operational log | Recorded | Built | VERIFIED (code: `src/ichnos/collectors/sysmon.py`): selected IDs 1, 3, 11, 12, 13, 15, 22, and 255 are parsed. VERIFIED (data): Sysmon logs only events selected by its active config; missing records do not prove an action did not happen. |
 | Microsoft Defender Operational log | Recorded | Built | VERIFIED (code: `src/ichnos/collectors/defender.py`): IDs 1116, 1117, and 5007 are parsed. |
 | Security/System log-clear records (1102/104), Sysmon service state (ID 4), process termination (ID 5), PowerShell events | Recorded | Next | TODO (author): define the exact event channels, audit settings, and field mappings. These sources are not currently parsed. |
-| Browser download history | Leftover artifacts | Next | TODO (author): choose supported browsers and retention/consent behavior. A history record may add URL context that event logs lack. |
+| Browser download history | Leftover artifacts | Next (moved) | TODO (author): choose supported browsers and retention/consent behavior. A history record may add URL context that event logs lack. |
 | Prefetch, Amcache, startup entries, services, scheduled tasks | Leftover artifacts | Later | TODO (author): select artifact parsers and explain each source's coverage and limits. |
 | Live processes and network connections with PID | Live snapshots | Next | DECISION: adopt `psutil` behind Ichnos-owned tools, subject to license review. A snapshot is time-sensitive and does not replace retained event evidence. |
 | Live startup items | Live snapshots | Later | TODO (author): define how this differs from persistence artifacts collected from disk/registry. |
+
+### Investigation method: system first, browser last
+
+DECISION: follow what crossed from the browser into the system, then widen. Open the browser's own data only for questions the system evidence cannot answer.
+
+Anchors (starting points): a file (path/hash), a process (GUID), a Defender detection, a network destination, or a registry/startup item.
+
+| Question | Evidence sources | Status | Known blind spots |
+| --- | --- | --- | --- |
+| A. What arrived? File written, its hash, location, origin (download tag, Defender record). | Sysmon file/stream events; Defender record; future Zone.Identifier scan | Partial | VERIFIED (data): Sysmon file/stream events appear only when a config rule matches. VERIFIED (data): files that never completed have no tag (quarantined EICAR download). UNVERIFIED: a download tag can be removed. |
+| B. What ran? Process, parent, command line, still running or ended. | Sysmon process-create events; future process-termination events and live snapshot | Partial | Process creates are parsed; terminate events and a live “still running” view are not built. |
+| C. What did it connect to / what is it listening on? Ports, destinations, timing. | Sysmon ID 3 (config-dependent); Security 5156 (connection allowed) and 5154 (application allowed to listen); future live connection list | Partial | VERIFIED (doc: https://learn.microsoft.com/fr-fr/previous-versions/windows/it-pro/windows-server-2008-R2-and-2008/dd772749(v=ws.10)): 5156 and 5154 come from the Filtering Platform Connection audit setting, which is not configured by default and has high event volume. VERIFIED (doc, secondary: https://system32.eventsentry.com/security/event/5156): 5156 carries process ID, application path as a device path, addresses and ports, not hostnames. VERIFIED (data): observed Sysmon network events show addresses only, and the stock config did not log browser connections. Message content is not visible (encrypted); only metadata (who, when, how often). UNVERIFIED: any source of per-connection byte volume. |
+| D. What changed? Files, registry persistence, services, scheduled tasks, Defender settings. | Sysmon file/registry and Defender setting events; future service/task collectors | Partial | Files, registry and Defender settings are parsed; services, tasks and deletions are not. |
+| E. What is in memory? Injected or hidden code. | Future targeted memory analysis | Later | Lab-first; see tool policy. |
+| F. Inside the browser (history, pages, extensions). | Optional browser-history parser plugins | Later | Needed only for facts system evidence never records (the page that led to a download, credential-phishing page with no file, installed extension). UNVERIFIED: Chromium family (Edge, Chrome, Brave, Opera, Vivaldi) shares one history format; Firefox differs. History can be cleared. VERIFIED (data): browser network attribution is by program name and time, not exact process instance. |
+
+DECISION: given an anchor, pivots return its relations: same process, parent and children, same file or hash, same program in a time window, same Defender detection ID, and same destination. Findings rules walk A to E in order and record every step checked, including empty results, with applicable coverage (“checked X, found nothing, source was recording” vs. “could not check”).
+
+DECISION: use browser-agnostic provenance ranking: (1) download tag on the file, (2) Defender detection record, (3) browser-history plugins, (4) network metadata by process. Disagreement between sources is itself evidence (for example, a download tag with no history entry may mean history was cleared).
+
+VERIFIED (doc, secondary: https://en.wikipedia.org/wiki/Server_Name_Indication): TLS server name indication is unencrypted in the original design; Encrypted Client Hello hides it, and Chromium 117 enabled it by default but it needs keys in DNS. Sources disagree on real-world coverage (UNVERIFIED). DECISION: do not build on packet capture; it carries a heavy privacy burden. DECISION: rule out an Ichnos kernel driver, TLS-intercepting proxy and browser extensions because they add attack surface or break trust.
+
+### Protective mode
+
+DECISION: design now, build later. Distinguish investigation (on demand, anchored) from protection (continuous: the same rules evaluate new events as they arrive and show the user what changed).
+
+- DECISION: notify and explain; do not block or change anything automatically. State-changing actions stay at L3: off by default, approved per action, and reversible where possible.
+- DECISION: every notice names its evidence IDs, strength, benign alternatives and coverage in plain language. No verdict words; retain the forbidden-word guard test.
+- DECISION: control noise with a baseline list of routine activity that records sources, rate limits and grouping. VERIFIED (data): a burst of about 45 Defender setting-change events in one second, a browser resetting its own autostart value, and VM tools spawning a console were observed.
+- DECISION: protective mode is opt-in, has a visible on/off state and resource budget, shows what it watches, and has a stop-everything control. It needs the always-on collector, so the privileged part stays small and separate.
+- Candidate triggers (UNVERIFIED usefulness until lab-tested): a new executable in Downloads; a new autostart entry, service or scheduled task; a new listening port; a program from a user-writable folder connecting out; a Defender setting change for a detected threat; log clearing or Sysmon service stop; a changed Sysmon config hash.
+- DECISION: protective mode inherits the consent model, privacy rules and self-integrity checks in sections 7 to 9. If integrity checks fail, say “evidence integrity unknown” rather than reassuring the user.
+- DECISION: protective mode is not antivirus and never claims the device is safe.
+
+### Additional evidence sources
+
+| Source | Class | Status | Notes |
+| --- | --- | --- | --- |
+| Zone.Identifier download tag scan | Leftover artifacts | Next | Browser-agnostic read of files in the user's Downloads folder. Partial: stream events can be collected when configured, but there is no folder scan. Scope and consent are TODO (author). A tag may not exist for an incomplete download; removal is UNVERIFIED. |
+| Security 5156 / 5154 Filtering Platform events | Recorded | Later | Requires explicit audit-policy configuration; high event volume (VERIFIED (doc): see references). 5156 records connection metadata and device-path application identity, not hostname (VERIFIED (doc), secondary). |
+| Live snapshot (processes, connections with owning PID, listeners, startup entries) | Live snapshots | Next | Not built. Point-in-time only; requires consent and clear snapshot timestamp. |
+| Browser history parser plugin | Leftover artifacts | Later | Optional and question-driven; history may be cleared. Chromium-family shared format is UNVERIFIED; Firefox may need a distinct adapter. |
+
+### Open questions
+
+- TODO (author): which anchors must the MVP support?
+- TODO (author): should protective mode default to off or notify-only?
+- TODO (author): what notification thresholds and grouping limits are acceptable?
+- TODO (author): do live snapshots count as L1, and does download-tag scanning count as L1 or L2?
+- TODO (author): what may be scanned on shared machines, and whose data may be included?
 
 - VERIFIED (data): browser DNS lookups did not appear as Sysmon ID 22 events in the lab. Secondary source notes are recorded in [references.md](references.md).
 - VERIFIED (data): Sysmon logs are circular in the lab, so evidence expires as the log wraps.
@@ -187,9 +237,22 @@ Done when: scenario answer keys identify which questions are answered, partly an
 
 ### Phase 1.5 — Findings and coverage (next)
 
-Build findings/rules; browser-history collector; Security/System log-clear collectors and Sysmon ID 4; psutil live snapshot; coverage service (oldest record, config hash, sensor gaps); config-hash recording; event hash chain; tamper scenario; and more scenarios (persistence, script run, account change).
+Build findings/rules; browser-history collector (moved to Phase 2, optional plugin); Security/System log-clear collectors and Sysmon ID 4; psutil live snapshot; coverage service (oldest record, config hash, sensor gaps); config-hash recording; event hash chain; tamper scenario; and more scenarios (persistence, script run, account change).
 
 Done when: each initial rule passes tests against scenario answer keys, coverage limits are visible, and a lab tamper scenario is detected or reported as integrity unknown.
+
+### Phase 1.5 — System-level first, in this order
+
+1. Download-tag scan: read Zone.Identifier for files in the user's Downloads folder; browser-agnostic; scope and consent follow section 7. Done when: a read-only scan reports matching paths, tag fields and coverage without opening file contents, with explicit scope/consent tests.
+2. Process terminate (Sysmon ID 5) and Sysmon service state (ID 4). Done when: both parse into events with tested timestamps, identities and XML fixtures.
+3. Security/System log-clear events (1102, 104). Done when: both channels are collected and parsed, and missing audit coverage is shown.
+4. Live snapshot with psutil: processes, connections with owning PID, listeners, startup entries. Done when: an opt-in, timestamped snapshot returns bounded results and identifies unavailable fields.
+5. Services and scheduled tasks. Done when: read-only collectors enumerate them and tests cover permission failures and empty results.
+6. Filtering Platform Connection auditing (5156, 5154) as a second network source; installer would enable the audit policy. Done when: the opt-in policy and its high-volume impact are disclosed, records parse, and uninstall restores the prior policy.
+7. Pivots and the findings engine. Done when: each A–E investigation step records evidence, empty results and applicable coverage and passes scenario answer keys.
+8. Coverage service, hash chain, tamper scenario, and more scenarios. Done when: collection health/config/oldest-record data is reported, tampering is detected or integrity is marked unknown, and scenarios have answer keys.
+
+Browser history parsers: moved to Phase 2, as optional plugins, Chromium family first (family-wide format remains UNVERIFIED).
 
 ### Phase 2 — Tool registry and targeted analysis
 
@@ -216,3 +279,15 @@ Done when: action approval/reversal, local privacy defaults, integrity checks, i
 - UNVERIFIED: `SQLiteStore.add_new` uses `INSERT OR IGNORE`, which may count a non-duplicate constraint failure as a duplicate; review behavior before relying on duplicate totals.
 - TODO (author): decide defaults for L0/L1, consent display, L2 approval frequency, account and folder scope, retention, export/deletion, and shared-device privacy.
 - TODO (author): verify third-party licenses and obtain legal advice where distribution choices depend on interpretation.
+
+## Documentation update record
+
+Files changed: `docs/plan.md`, `docs/references.md`, `docs/status.md`.
+
+### Prompt/code contradictions and implementation gaps
+
+- The requested download-tag scan is not implemented: the Sysmon collector parses matching event 15 records, but does not scan the Downloads folder or arbitrary files.
+- Sysmon IDs 4 and 5 and Security/System IDs 1102 and 104 are not currently parsed. Security 5156/5154 are also not collected or parsed.
+- No live psutil snapshot, service/task collector, findings engine, coverage service, event hash chain, or protective mode is implemented. These remain roadmap items.
+- Existing browser network reporting groups by program filename and time, as described in the prompt; it does not attribute a connection to an exact process instance or reveal the queried name.
+- The existing Phase 1.5 roadmap bundled a browser-history collector among next steps; this update marks it moved to Phase 2 as an optional plugin, in line with the new system-first decision.

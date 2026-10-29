@@ -14,6 +14,10 @@
 | Sysmon DNS query troubleshooting thread (Edge ID 22 observation) | https://learn.microsoft.com/en-us/answers/questions/1323904/sysmon-dns-query-is-not-working | Secondary, forum | TODO (author) |
 | SwiftOnSecurity config issue cited in lab notes; link availability and evidentiary value need author review | https://git.tdem.in/SwiftOnSecurity/sysmon-config/issues/177 | Unverified secondary, forum | TODO (author) |
 | Chromium built-in DNS resolver notes | https://docs.dns0.eu/known-issues/chromium-based-browsers | Secondary | TODO (author) |
+| Filtering Platform Connection audit, 5156 and 5154, default and volume | https://learn.microsoft.com/fr-fr/previous-versions/windows/it-pro/windows-server-2008-R2-and-2008/dd772749(v=ws.10) | Primary | TODO (author) |
+| Event 5156 fields | https://system32.eventsentry.com/security/event/5156 | Secondary | TODO (author) |
+| SNI and Encrypted Client Hello | https://en.wikipedia.org/wiki/Server_Name_Indication | Secondary | TODO (author) |
+| ECH coverage in browsers (conflicting) | https://blog.send.win/how-encrypted-client-hello-protects-your-browsing-privacy/ | Secondary | TODO (author) |
 
 ## Source notes
 
