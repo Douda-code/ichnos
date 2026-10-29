@@ -38,6 +38,21 @@ class Query:
     def events_for_process(self, process_guid: str) -> list[Event]:
         return self._store.events_for_process(process_guid)
 
+    def process_end(self, process_guid: str) -> Event | None:
+        """Return the earliest recorded termination, if one exists.
+
+        None means no termination was recorded, not that the process is still
+        running, because the active Sysmon configuration may omit terminations.
+        """
+        terminations = [
+            event
+            for event in self.events_for_process(process_guid)
+            if event.category == "process_terminate"
+        ]
+        if not terminations:
+            return None
+        return min(terminations, key=lambda event: (event.timestamp, event.event_id))
+
     def ancestors(self, process_guid: str, max_depth: int = 20) -> list[Event]:
         seen: set[str] = {process_guid}
         start = self._process_create(process_guid)

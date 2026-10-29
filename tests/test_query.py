@@ -112,3 +112,40 @@ def test_events_for_process_time_ordered_and_scoped() -> None:
         store.add_many([e1, e2, other])
         got = Query(store).events_for_process("{x}")
     assert [e.event_id for e in got] == ["e2", "e1"]
+
+
+def test_process_end_returns_earliest_termination_for_guid_only() -> None:
+    created = _pc("created", "{target}", _ts(0))
+    later_end = Event(
+        event_id="end-later",
+        timestamp=_ts(3),
+        host="h",
+        source="sysmon",
+        source_event_id=5,
+        category="process_terminate",
+        process_guid="{target}",
+    )
+    first_end = Event(
+        event_id="end-first",
+        timestamp=_ts(2),
+        host="h",
+        source="sysmon",
+        source_event_id=5,
+        category="process_terminate",
+        process_guid="{target}",
+    )
+    other_end = Event(
+        event_id="end-other",
+        timestamp=_ts(1),
+        host="h",
+        source="sysmon",
+        source_event_id=5,
+        category="process_terminate",
+        process_guid="{other}",
+    )
+    with SQLiteStore() as store:
+        store.add_many([created, later_end, first_end, other_end])
+        query = Query(store)
+        assert query.process_end("{target}") == first_end
+        assert query.process_end("{other}") == other_end
+        assert query.process_end("{created-only}") is None

@@ -14,6 +14,8 @@ _T = f"{{{_NS}}}"
 _UTC_FMT = "%Y-%m-%d %H:%M:%S.%f"
 _CATEGORY = {
     1: "process_create",
+    4: "sensor_state",
+    5: "process_terminate",
     3: "network_connect",
     11: "file_create",
     12: "registry_change",
@@ -83,7 +85,33 @@ def parse_sysmon_xml(xml: str) -> Event | None:
     file_hash: str | None = None
     details: dict[str, str] = {}
 
-    if sysmon_id == 1:
+    if sysmon_id == 5:
+        if not process_guid:
+            raise ValueError("missing EventData ProcessGuid for process termination")
+        rule_name = fields.get("RuleName", "")
+        if rule_name not in {"", "-"}:
+            details["rule_name"] = rule_name
+    elif sysmon_id == 4:
+        # Service state records describe Sysmon itself, not an observed process.
+        process_guid = None
+        pid = None
+        image = None
+        user = None
+        execution = system.find(f"{_T}Execution")
+        service_process_id = execution.get("ProcessID") if execution is not None else None
+        state = fields.get("State")
+        version = fields.get("Version")
+        schema_version = fields.get("SchemaVersion")
+        if state is not None:
+            details["state"] = state[:50]
+        if version:
+            details["sysmon_version"] = version
+        if schema_version:
+            details["schema_version"] = schema_version
+        if service_process_id:
+            # This is the Sysmon service PID; it changes when the service restarts.
+            details["service_process_id"] = service_process_id
+    elif sysmon_id == 1:
         command_line = fields.get("CommandLine")
         parent_guid = fields.get("ParentProcessGuid")
         parent_image = fields.get("ParentImage")

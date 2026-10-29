@@ -364,7 +364,115 @@ def test_unsupported_event_id_returns_none() -> None:
             _data("ProcessGuid", "{p}"),
         ]
     )
-    assert parse_sysmon_xml(_wrap(5, 1, body)) is None
+    assert parse_sysmon_xml(_wrap(8, 1, body)) is None
+
+
+def test_process_terminate_mapping_and_missing_guid() -> None:
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 20:42:04.921"),
+            _data("RuleName", "-"),
+            _data("ProcessGuid", "{terminated}"),
+            _data("ProcessId", "4242"),
+            _data("Image", r"C:\Tools\sample.exe"),
+            _data("User", r"DOMAIN\user"),
+        ]
+    )
+    event = parse_sysmon_xml(_wrap(5, 5001, body))
+    assert event is not None
+    assert event.category == "process_terminate"
+    assert event.process_guid == "{terminated}"
+    assert event.pid == 4242
+    assert event.image == r"C:\Tools\sample.exe"
+    assert event.user == r"DOMAIN\user"
+    assert event.command_line is None
+    assert event.parent_guid is None
+    assert event.parent_image is None
+    assert "rule_name" not in event.details
+
+    missing_guid = body.replace(_data("ProcessGuid", "{terminated}") + "\n", "")
+    with pytest.raises(ValueError, match="ProcessGuid"):
+        parse_sysmon_xml(_wrap(5, 5002, missing_guid))
+
+
+def test_sensor_state_mapping_and_unknown_state() -> None:
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 20:42:04.921"),
+            _data("State", "Started"),
+            _data("Version", "15.22"),
+            _data("SchemaVersion", "4.91"),
+        ]
+    )
+    xml = _wrap(4, 5003, body).replace(
+        "</System>", '<Execution ProcessID="321" ThreadID="654" /></System>'
+    )
+    event = parse_sysmon_xml(xml)
+    assert event is not None
+    assert event.category == "sensor_state"
+    assert event.details["state"] == "Started"
+    assert event.details["sysmon_version"] == "15.22"
+    assert event.details["schema_version"] == "4.91"
+    assert event.details["service_process_id"] == "321"
+    assert event.process_guid is None
+    assert event.pid is None
+    assert event.image is None
+    assert event.user is None
+    assert event.command_line is None
+    assert event.parent_guid is None
+    assert event.parent_image is None
+
+    unknown_state = body.replace("Started", "Paused by future version")
+    unknown_event = parse_sysmon_xml(
+        _wrap(4, 5004, unknown_state).replace(
+            "</System>", '<Execution ProcessID="321" /></System>'
+        )
+    )
+    assert unknown_event is not None
+    assert unknown_event.details["state"] == "Paused by future version"
+
+    long_state = body.replace("Started", "x" * 60)
+    long_event = parse_sysmon_xml(_wrap(4, 5005, long_state))
+    assert long_event is not None
+    assert long_event.details["state"] == "x" * 50
+
+
+@pytest.mark.parametrize(
+    ("event_id", "event_data"),
+    [
+        (
+            5,
+            [
+                _data("RuleName", "-"),
+                _data("ProcessGuid", "{terminated}"),
+                _data("ProcessId", "4242"),
+                _data("Image", "sample.exe"),
+            ],
+        ),
+        (
+            4,
+            [
+                _data("State", "Started"),
+                _data("Version", "15.22"),
+                _data("SchemaVersion", "4.91"),
+            ],
+        ),
+    ],
+)
+def test_new_event_types_honour_large_timestamp_skew(
+    event_id: int, event_data: list[str]
+) -> None:
+    body = "\n".join([_data("UtcTime", "2026-10-23 17:23:05.058"), *event_data])
+    if event_id == 4:
+        body += "\n"
+    event = parse_sysmon_xml(
+        _wrap(event_id, 5006, body, system_time="2026-10-25T21:51:34.3470000Z")
+    )
+    assert event is not None
+    assert event.timestamp.isoformat(timespec="milliseconds") == "2026-10-25T21:51:34.347+00:00"
+    assert event.details["logged_at_utc"] == "2026-10-25T21:51:34.347Z"
+    assert event.details["sysmon_utc_time"] == "2026-10-23T17:23:05.058Z"
+    assert event.details["timestamp_source"] == "log_time"
 
 
 def test_malformed_xml_and_missing_utctime_raise() -> None:
@@ -493,7 +601,7 @@ def test_read_sysmon_events_read_result_and_subprocess_encoding() -> None:
         ]
     )
     good = _wrap(1, 1, ok_body)
-    unsupported = _wrap(5, 2, _data("UtcTime", "2026-10-22 20:42:04.921"))
+    unsupported = _wrap(8, 2, _data("UtcTime", "2026-10-22 20:42:04.921"))
     stdout = good + unsupported + "<Event><broken"
     with patch("ichnos.collectors.sysmon.subprocess.run") as run:
         run.return_value = MagicMock(returncode=0, stdout=stdout, stderr="")
