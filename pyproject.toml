@@ -8,6 +8,9 @@ version = "0.1.0"
 description = "Event tracking and SQLite storage for Ichnos"
 requires-python = ">=3.12"
 
+[project.scripts]
+ichnos = "ichnos.cli:main"
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 

@@ -137,6 +137,24 @@ class SQLiteStore:
         ).fetchall()
         return [self._row_to_event(r) for r in rows]
 
+    def events_for_source(self, source: str) -> list[Event]:
+        rows = self._conn.execute(
+            _SELECT + " WHERE source = ? ORDER BY timestamp ASC",
+            (source,),
+        ).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    def event_time_bounds(self, source: str) -> tuple[datetime | None, datetime | None]:
+        row = self._conn.execute(
+            "SELECT MIN(timestamp), MAX(timestamp) FROM events WHERE source = ?",
+            (source,),
+        ).fetchone()
+        oldest, newest = row[0], row[1]
+        return (
+            _parse_ts(oldest) if oldest is not None else None,
+            _parse_ts(newest) if newest is not None else None,
+        )
+
     def children_of(self, parent_guid: str) -> list[Event]:
         rows = self._conn.execute(
             _SELECT + " WHERE parent_guid = ? AND category = ? ORDER BY timestamp ASC",

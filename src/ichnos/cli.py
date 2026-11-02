@@ -1,0 +1,186 @@
+from __future__ import annotations
+
+import argparse
+import sqlite3
+import sys
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Sequence
+
+from ichnos.config import Settings, load_settings
+from ichnos.coverage import coverage_for_window
+from ichnos.ingest import IngestReport, ingest_all
+from ichnos.playbooks.detection import _clean, render_report, run_detection_playbooks
+from ichnos.query.api import Query
+from ichnos.store.sqlite_store import SQLiteStore
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ValueError(message)
+
+
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a positive integer") from exc
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def _add_common_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--db", default=argparse.SUPPRESS, help="SQLite database path")
+    parser.add_argument("--config", default=argparse.SUPPRESS, help="TOML settings file")
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = _ArgumentParser(prog="ichnos", description="Local Windows event investigation tools")
+    parser.add_argument("--db", default=argparse.SUPPRESS, help="SQLite database path")
+    parser.add_argument("--config", default=argparse.SUPPRESS, help="TOML settings file")
+    parser.add_argument("--coverage-days", type=_positive_int, default=argparse.SUPPRESS, help="coverage lookback window in days")
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=_ArgumentParser)
+
+    collect = commands.add_parser("collect", help="collect enabled local evidence")
+    _add_common_options(collect)
+
+    report = commands.add_parser("report", help="render Defender detection reports")
+    _add_common_options(report)
+    report.add_argument("--days", type=_positive_int, default=7, help="lookback window in days (default: 7)")
+
+    status = commands.add_parser("status", help="summarize the local event database")
+    _add_common_options(status)
+    status.add_argument(
+        "--coverage-days",
+        type=_positive_int,
+        default=argparse.SUPPRESS,
+        help="coverage lookback window in days (default: 7)",
+    )
+    return parser
+
+
+def _settings_for_args(args: argparse.Namespace) -> Settings:
+    settings = load_settings(getattr(args, "config", None))
+    for warning in settings.warnings:
+        print(f"warning: {_clean(warning)}", file=sys.stderr)
+    db_override = getattr(args, "db", None)
+    if db_override:
+        path = Path(db_override).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        settings = replace(settings, db_path=path)
+    return settings
+
+
+def _prepare_database(settings: Settings) -> Path:
+    db_path = Path(settings.db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    return db_path
+
+
+def _run_collect(settings: Settings) -> int:
+    db_path = _prepare_database(settings)
+    with SQLiteStore(str(db_path)) as store:
+        results = ingest_all(store, settings)
+    for source, result in results.items():
+        if isinstance(result, str):
+            print(f"{_clean(source)}: error: {_clean(result)}")
+            continue
+        line = (
+            f"{_clean(source)}: inserted={result.inserted} duplicates={result.duplicates} "
+            f"unsupported={result.unsupported} malformed={result.malformed_count}"
+        )
+        if result.scanned or result.tagged or result.skipped_by_extension:
+            line += (
+                f" scanned={result.scanned} tagged={result.tagged}"
+                f" skipped_by_extension={result.skipped_by_extension}"
+            )
+        if result.errors:
+            line += f" errors={_clean('; '.join(result.errors))}"
+        print(line)
+    return 0
+
+
+def _run_report(settings: Settings, days: int) -> int:
+    db_path = _prepare_database(settings)
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=days)
+    with SQLiteStore(str(db_path)) as store:
+        reports = run_detection_playbooks(Query(store), start, end)
+    if not reports:
+        print("No Defender detections recorded in the selected window.")
+        return 0
+    for index, report in enumerate(reports):
+        if index:
+            print()
+        print(render_report(report))
+    return 0
+
+
+def _run_status(settings: Settings, coverage_days: int = 7) -> int:
+    db_path = _prepare_database(settings)
+    coverage_end = datetime.now(timezone.utc)
+    coverage_start = coverage_end - timedelta(days=coverage_days)
+    with SQLiteStore(str(db_path)) as store:
+        coverage = coverage_for_window(
+            Query(store),
+            coverage_start,
+            coverage_end,
+        )
+    with sqlite3.connect(str(db_path)) as connection:
+        categories = connection.execute(
+            "SELECT category, COUNT(*) FROM events GROUP BY category ORDER BY category"
+        ).fetchall()
+        oldest, newest = connection.execute(
+            "SELECT MIN(timestamp), MAX(timestamp) FROM events"
+        ).fetchone()
+
+    print(f"Database: {_clean(str(db_path))}")
+    print("Events by category:")
+    if categories:
+        for category, count in categories:
+            print(f"  {_clean(str(category))}: {count}")
+    else:
+        print("  (none)")
+    print(f"Oldest event: {_clean(oldest) if oldest else '(none)'}")
+    print(f"Newest event: {_clean(newest) if newest else '(none)'}")
+    sources = ", ".join(_clean(source) for source in settings.enabled_sources)
+    print(f"Enabled sources: {sources or '(none)'}")
+    print(f"Coverage window: {_clean(_format_cli_time(coverage_start))} to {_clean(_format_cli_time(coverage_end))}")
+    for source in coverage.sources:
+        oldest = _format_cli_time(source.oldest_stored) if source.oldest_stored else "(none)"
+        newest = _format_cli_time(source.newest_stored) if source.newest_stored else "(none)"
+        line = (
+            f"Coverage {source.source}: {source.status}; oldest={oldest}; newest={newest}"
+        )
+        if source.reasons:
+            line += f"; reasons={'; '.join(source.reasons)}"
+        print(_clean(line))
+    return 0
+
+
+def _format_cli_time(value: datetime) -> str:
+    return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        args = _parser().parse_args(argv)
+        settings = _settings_for_args(args)
+        if args.command == "collect":
+            return _run_collect(settings)
+        if args.command == "report":
+            return _run_report(settings, args.days)
+        if args.command == "status":
+            return _run_status(settings, getattr(args, "coverage_days", 7))
+        raise ValueError(f"unsupported command: {args.command}")
+    except Exception as exc:
+        message = str(exc).strip() or type(exc).__name__
+        print(f"error: {_clean(message)}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

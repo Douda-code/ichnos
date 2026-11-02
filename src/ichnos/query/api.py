@@ -38,6 +38,13 @@ class Query:
     def events_for_process(self, process_guid: str) -> list[Event]:
         return self._store.events_for_process(process_guid)
 
+    def events_for_source(self, source: str) -> list[Event]:
+        return self._store.events_for_source(source)
+
+    def event_time_bounds(self, source: str) -> tuple[datetime | None, datetime | None]:
+        """Return the oldest and newest stored event times for one source."""
+        return self._store.event_time_bounds(source)
+
     def process_end(self, process_guid: str) -> Event | None:
         """Return the earliest recorded termination, if one exists.
 
