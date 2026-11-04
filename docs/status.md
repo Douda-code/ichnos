@@ -14,6 +14,9 @@
 - VERIFIED (code: `src/ichnos/collectors/registry.py`, `src/ichnos/ingest.py`): enabled sources are described in one collector registry; `ingest_all` records per-source errors and continues with remaining sources.
 - VERIFIED (code: `src/ichnos/cli.py`): `ichnos collect`, `ichnos report`, and `ichnos status` provide local human-readable collection, detection reports, and database summaries.
 - VERIFIED (code: `src/ichnos/playbooks/detection.py`): `run_detection_playbook` creates an evidence timeline and caveats; `run_detection_playbooks` groups detection events by `detection_id` and makes events without an ID separate reports; `render_report` sanitizes output through `_clean`.
+- VERIFIED (code: `src/ichnos/findings/`): deterministic findings rules record evidence IDs, strength, benign alternatives, follow-up, routine-activity notes, and recorder coverage. The baseline downgrades matches without removing findings.
+- VERIFIED (code: `src/ichnos/cli.py`): `ichnos investigate --days 7` runs the findings engine on each Defender detection group or on one window anchor when none are present.
+- Initial findings rules: `av_detection`, `download_source`, `threat_setting_changed`, `persistence_writes`, `log_cleared`, and `recorder_gaps`.
 - VERIFIED (code: `tests/test_playbook.py`): a guard test checks summaries, lineage, the rendered timeline, and raw XML for selected forbidden words/content. It does not check caveats or prove every unsafe change would be caught.
 - TODO (author): record the current `pytest` test count.
 
@@ -36,7 +39,7 @@ See the detailed order and “done when” criteria in [docs/plan.md](plan.md), 
 1. Add an opt-in psutil snapshot for processes, connections with owning PID, listeners and startup entries.
 2. Collect services and scheduled tasks.
 3. Add Security Filtering Platform events 5156/5154 with explicit audit-policy disclosure.
-4. Build pivots and the findings engine.
+4. Extend pivots and validate the findings engine against scenario answer keys.
 5. Build coverage reporting and the hash chain, run a tamper scenario, and add scenarios.
 
 Browser-history parsers are moved to Phase 2 as optional plugins; Chromium family first, pending format verification.

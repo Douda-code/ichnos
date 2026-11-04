@@ -10,9 +10,13 @@ from typing import Sequence
 
 from ichnos.config import Settings, load_settings
 from ichnos.coverage import coverage_for_window
+from ichnos.findings.engine import run_investigation
+from ichnos.findings.models import Anchor
+from ichnos.findings.render import render_investigation
 from ichnos.ingest import IngestReport, ingest_all
 from ichnos.playbooks.detection import _clean, render_report, run_detection_playbooks
 from ichnos.query.api import Query
+from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
 
 
@@ -49,6 +53,10 @@ def _parser() -> argparse.ArgumentParser:
     report = commands.add_parser("report", help="render Defender detection reports")
     _add_common_options(report)
     report.add_argument("--days", type=_positive_int, default=7, help="lookback window in days (default: 7)")
+
+    investigate = commands.add_parser("investigate", help="run deterministic evidence findings")
+    _add_common_options(investigate)
+    investigate.add_argument("--days", type=_positive_int, default=7, help="lookback window in days (default: 7)")
 
     status = commands.add_parser("status", help="summarize the local event database")
     _add_common_options(status)
@@ -119,6 +127,42 @@ def _run_report(settings: Settings, days: int) -> int:
     return 0
 
 
+def _run_investigate(settings: Settings, days: int) -> int:
+    db_path = _prepare_database(settings)
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=days)
+    with SQLiteStore(str(db_path)) as store:
+        query = Query(store)
+        detections = query.events_in_window(start, end, category="defender_detection")
+        grouped: dict[str, list[Event]] = {}
+        standalone: list[Event] = []
+        for event in detections:
+            detection_id = event.details.get("detection_id")
+            if detection_id is None:
+                standalone.append(event)
+            else:
+                grouped.setdefault(str(detection_id), []).append(event)
+        groups = list(grouped.values()) + [[event] for event in standalone]
+        groups.sort(key=lambda group: (min(item.timestamp for item in group), group[0].event_id))
+        anchors = [
+            Anchor(
+                kind="detection",
+                event=min(group, key=lambda item: (item.timestamp, item.event_id)),
+                start=min(group, key=lambda item: (item.timestamp, item.event_id)).timestamp - timedelta(seconds=120),
+                end=min(group, key=lambda item: (item.timestamp, item.event_id)).timestamp + timedelta(seconds=120),
+            )
+            for group in groups
+        ]
+        if not anchors:
+            anchors = [Anchor(kind="window", event=None, start=start, end=end)]
+        reports = [run_investigation(query, anchor) for anchor in anchors]
+    for index, report in enumerate(reports):
+        if index:
+            print()
+        print(render_investigation(report))
+    return 0
+
+
 def _run_status(settings: Settings, coverage_days: int = 7) -> int:
     db_path = _prepare_database(settings)
     coverage_end = datetime.now(timezone.utc)
@@ -173,6 +217,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_collect(settings)
         if args.command == "report":
             return _run_report(settings, args.days)
+        if args.command == "investigate":
+            return _run_investigate(settings, args.days)
         if args.command == "status":
             return _run_status(settings, getattr(args, "coverage_days", 7))
         raise ValueError(f"unsupported command: {args.command}")
