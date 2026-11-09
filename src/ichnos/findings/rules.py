@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from datetime import timedelta
 from pathlib import PureWindowsPath
 from typing import Callable, TypeAlias
@@ -23,10 +22,6 @@ from ichnos.schema.event import Event
 
 Rule: TypeAlias = Callable[[Query, Anchor, CoverageReport], RuleResult]
 
-_FORBIDDEN = re.compile(
-    r"malicious|attack|attacker|overrode|override|infected|compromised|virus|hacked|safe|clean",
-    re.IGNORECASE,
-)
 # This marker list is not verified as a complete inventory of persistence locations.
 _PERSISTENCE_MARKERS = (
     r"\currentversion\run",
@@ -45,9 +40,10 @@ _PERSISTENCE_MARKERS = (
 )
 
 
-def neutral_text(value: str) -> str:
-    """Bound event text and keep report wording inside the neutral vocabulary."""
-    return _FORBIDDEN.sub("recorded text", _clean(value))
+def bound_text(value: str) -> str:
+    """Apply display cleaning and caps without rewriting recorded evidence."""
+    # Keep evidence faithful; tests guard Ichnos-authored wording separately.
+    return _clean(value)
 
 
 def _coverage_status(coverage: CoverageReport, sources: tuple[str, ...]) -> CoverageStatus:
@@ -62,7 +58,7 @@ def _coverage_status(coverage: CoverageReport, sources: tuple[str, ...]) -> Cove
 
 def _reasons(coverage: CoverageReport, sources: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(
-        neutral_text(reason)
+        bound_text(reason)
         for item in coverage.sources
         if item.source in sources and item.status != "covered"
         for reason in item.reasons
@@ -81,17 +77,17 @@ def _finding(
     routine_note: str | None = None,
 ) -> Finding:
     # Every finding must point to at least one record, even if an ID is malformed.
-    safe_evidence = tuple(_clean(item) for item in evidence if item) or ("unknown event id",)
+    safe_evidence = tuple(bound_text(item) for item in evidence if item) or ("unknown event id",)
     return Finding(
         rule_id=rule_id,
-        claim=neutral_text(claim),
+        claim=bound_text(claim),
         evidence=safe_evidence,
         strength=strength,
-        benign_alternatives=tuple(neutral_text(item) for item in alternatives),
+        benign_alternatives=tuple(bound_text(item) for item in alternatives),
         required_sources=required,
         coverage_status=status,
-        needed_followup=neutral_text(followup),
-        routine_note=neutral_text(routine_note) if routine_note else None,
+        needed_followup=bound_text(followup),
+        routine_note=bound_text(routine_note) if routine_note else None,
     )
 
 
@@ -109,7 +105,7 @@ def _result(
         findings=tuple(findings),
         check=CheckRecord(
             rule_id=rule_id,
-            checked=neutral_text(checked),
+            checked=bound_text(checked),
             found=len(findings),
             coverage_status=status,
             coverage_reasons=_reasons(coverage, required),
@@ -179,7 +175,8 @@ def download_source(query: Query, anchor: Anchor, coverage: CoverageReport) -> R
     consulted: list[str] = []
     for detection in detections:
         file_path = detection.details.get("file_path") or ""
-        file_name = PureWindowsPath(file_path).name.casefold()
+        file_name = PureWindowsPath(file_path).name
+        file_name_key = file_name.casefold()
         urls: list[str] = []
         source_url = detection.details.get("source_url")
         if source_url:
@@ -189,7 +186,7 @@ def download_source(query: Query, anchor: Anchor, coverage: CoverageReport) -> R
         evidence_ids = [detection.event_id]
         for tag in tags:
             target = tag.details.get("target_file") or tag.details.get("file_name") or ""
-            if file_name and PureWindowsPath(target).name.casefold() == file_name:
+            if file_name_key and PureWindowsPath(target).name.casefold() == file_name_key:
                 evidence_ids.append(tag.event_id)
                 consulted.append("matching download-tag records")
                 for key in ("host_url", "referrer_url"):
@@ -349,11 +346,11 @@ def recorder_gaps(query: Query, anchor: Anchor, coverage: CoverageReport) -> Rul
 def _strip_url(value: str) -> str:
     parsed = urlsplit(value)
     if not parsed.scheme or not parsed.netloc:
-        return neutral_text(value)
+        return bound_text(value)
     hostname = parsed.hostname or ""
     host = f"[{hostname}]" if ":" in hostname else hostname
     port = f":{parsed.port}" if parsed.port is not None else ""
-    return neutral_text(parsed._replace(netloc=host + port, query="", fragment="").geturl())
+    return bound_text(parsed._replace(netloc=host + port, query="", fragment="").geturl())
 
 
 RULES: list[Rule] = [

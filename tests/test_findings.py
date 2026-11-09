@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import ast
+import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from ichnos.cli import main
 from ichnos.coverage import coverage_for_window
@@ -8,13 +11,34 @@ from ichnos.findings.baseline import BASELINE, is_routine
 from ichnos.findings.engine import run_investigation
 from ichnos.findings.facts import related_processes
 from ichnos.findings.models import Anchor, CheckRecord, Finding, RuleResult
-from ichnos.findings.render import render_investigation
+from ichnos.findings.render import _OUTCOME_TEXT, render_investigation
 from ichnos.findings.rules import RULES
 from ichnos.query.api import Query
 from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
 
 BASE = datetime(2026, 11, 4, 12, 0, tzinfo=timezone.utc)
+FORBIDDEN_WORDS = re.compile(
+    r"\b(?:malicious|attack|attacker|overrode|override|infected|compromised|virus|hacked|safe|clean)\b",
+    re.IGNORECASE,
+)
+
+
+def assert_no_forbidden_words(text: str) -> None:
+    assert FORBIDDEN_WORDS.search(text) is None
+
+
+def _runtime_string_literals() -> list[str]:
+    package = Path(__file__).parents[1] / "src" / "ichnos" / "findings"
+    values: list[str] = []
+    for filename in ("rules.py", "render.py"):
+        tree = ast.parse((package / filename).read_text(encoding="utf-8"))
+        values.extend(
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        )
+    return values
 
 
 def event(
@@ -262,32 +286,67 @@ def test_rule_exception_does_not_stop_later_rules() -> None:
     assert "private exception detail" not in result.checks[0].checked
 
 
-def test_renderer_neutralizes_forbidden_words_and_never_prints_raw_xml() -> None:
-    detection = detection_event(details_source_url="https://malicious.example/virus")
-    detection = Event(**{**detection.__dict__, "raw": "<Event>secret</Event>"})
+def test_renderer_authored_text_has_no_forbidden_words_and_never_prints_raw_xml() -> None:
+    detection = detection_event(details_source_url="https://example.org/file.zip")
+    detection = Event(**{**detection.__dict__, "details": {**detection.details, "file_path": r"C:\Users\test\Downloads\file.zip"}, "raw": "<Event>secret</Event>"})
     action = event("action", "defender", "defender_action", 1, source_event_id=1117,
-                   details={"detection_id": "incident-1", "action": "overrode"})
-    process = event("process", "sysmon", "process_create", 0, image=r"C:\Tools\bad.exe",
+                   details={"detection_id": "incident-1", "action": "Quarantined"})
+    process = event("process", "sysmon", "process_create", 0, image=r"C:\Tools\tool.exe",
                     process_guid="g1", pid=10)
-    detection = Event(**{**detection.__dict__, "pid": 10, "details": {**detection.details, "process_start_utc": BASE.strftime("%Y-%m-%dT%H:%M:%S.%fZ"), "threat_name": "malicious virus"}})
-    reg = event("reg", "sysmon", "registry_set", 2, image="bad.exe", process_guid="g1",
+    detection = Event(**{**detection.__dict__, "pid": 10, "details": {**detection.details, "process_start_utc": BASE.strftime("%Y-%m-%dT%H:%M:%S.%fZ")}})
+    reg = event("reg", "sysmon", "registry_set", 2, image="tool.exe", process_guid="g1",
                 details={"target_object": r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Bad"})
-    clear = event("clear", "windows_eventlog", "log_cleared", 4, pid=99, user="attacker",
+    clear = event("clear", "windows_eventlog", "log_cleared", 4, pid=99, user="operator",
                   details={"cleared_channel": "Security", "client_pid": "99"})
     net = event("gap", "sysmon", "sensor_health", 5, details={"sysmon_error_id": "QUEUE"})
     setting = event("setting", "defender", "defender_config_change", 6,
                     details={"setting": r"ThreatIDDefaultAction\42"})
-    store, query = fixture_query([detection, action, process, reg, clear, net, setting])
+    tag = event("tag", "zone_identifier", "download_tag", 7,
+                details={"target_file": r"C:\Users\test\Downloads\file.zip", "host_url": "https://example.org/file.zip"})
+    store, query = fixture_query([detection, action, process, reg, clear, net, setting, tag])
     try:
         result = run_investigation(query, detection_anchor(detection))
         rendered = render_investigation(result).casefold()
     finally:
         store.close()
-    for forbidden in ("malicious", "attack", "attacker", "overrode", "override", "infected", "compromised", "virus", "hacked", "safe", "clean"):
-        assert forbidden not in rendered
+    assert_no_forbidden_words(rendered)
     assert "<event" not in rendered
     assert all(finding.evidence and all(finding.evidence) for finding in result.findings)
     assert {finding.rule_id for finding in result.findings} == {rule.__name__ for rule in RULES}
+    assert _OUTCOME_TEXT["nothing_found_with_coverage"] == (
+        "Nothing notable was found in the records, and the recorders covered this period. "
+        "This does not rule out activity that no recorder captured."
+    )
+    for authored_text in [*_OUTCOME_TEXT.values(), *_runtime_string_literals()]:
+        assert_no_forbidden_words(authored_text)
+
+
+def test_renderer_preserves_evidence_text_and_never_prints_raw_xml() -> None:
+    detection = detection_event(details_source_url="https://virus-total.example/attack-guide.pdf?token=secret")
+    detection = Event(**{
+        **detection.__dict__,
+        "pid": 10,
+        "details": {
+            **detection.details,
+            "file_path": r"C:\Users\test\Downloads\attack-guide.pdf",
+            "process_start_utc": BASE.strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        },
+        "raw": "<Event>private XML</Event>",
+    })
+    process = event("process", "sysmon", "process_create", 0, image=r"C:\Tools\safe_cleaner.exe",
+                    process_guid="g1", pid=10)
+    registry = event("registry", "sysmon", "registry_set", 2, image=r"C:\Tools\safe_cleaner.exe",
+                     process_guid="g1", details={"target_object": r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Entry"})
+    store, query = fixture_query([detection, process, registry])
+    try:
+        rendered = render_investigation(run_investigation(query, detection_anchor(detection))).casefold()
+    finally:
+        store.close()
+    assert "safe_cleaner.exe" in rendered
+    assert "virus-total.example" in rendered
+    assert "attack-guide.pdf" in rendered
+    assert "recorded text" not in rendered
+    assert "<event" not in rendered
 
 
 def test_cli_investigate_runs_on_database_with_and_without_detections(tmp_path, capsys) -> None:
