@@ -18,6 +18,7 @@ from ichnos.playbooks.detection import _clean, render_report, run_detection_play
 from ichnos.query.api import Query
 from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
+from ichnos.tools.registry import TOOLS
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -66,6 +67,13 @@ def _parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help="coverage lookback window in days (default: 7)",
     )
+
+    tools_command = commands.add_parser("tools", help="list registered tools and permission requirements")
+    _add_common_options(tools_command)
+
+    audit = commands.add_parser("audit", help="show recent tool-call audit records")
+    _add_common_options(audit)
+    audit.add_argument("--limit", type=_positive_int, default=20, help="number of audit records to show (default: 20)")
     return parser
 
 
@@ -205,6 +213,36 @@ def _run_status(settings: Settings, coverage_days: int = 7) -> int:
     return 0
 
 
+def _run_tools(settings: Settings) -> int:
+    for spec in TOOLS.values():
+        implementation = "implemented" if spec.implemented else "planned"
+        access = "allowed" if settings.granted_level >= spec.level else f"needs level {spec.level}"
+        mode = "read-only" if spec.read_only else "system-changing"
+        print(
+            f"{_clean(spec.name)} | level {spec.level} | {implementation} | {mode} | {access} | "
+            f"{_clean(spec.description)} | Privacy: {_clean(spec.privacy_note)}"
+        )
+    return 0
+
+
+def _run_audit(settings: Settings, limit: int) -> int:
+    db_path = _prepare_database(settings)
+    with SQLiteStore(str(db_path)) as store:
+        entries = store.audit_list(limit)
+    if not entries:
+        print("No tool calls have been recorded.")
+        return 0
+    for entry in entries:
+        error = f"; error={_clean(str(entry['error']))}" if entry["error"] else ""
+        print(
+            f"{_clean(str(entry['time']))} caller={_clean(str(entry['caller']))} "
+            f"tool={_clean(str(entry['tool']))} level={entry['level']} "
+            f"ok={str(entry['ok']).lower()} count={entry['result_count']} "
+            f"params={_clean(str(entry['params_json']))}{error}"
+        )
+    return 0
+
+
 def _format_cli_time(value: datetime) -> str:
     return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
@@ -221,6 +259,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_investigate(settings, args.days)
         if args.command == "status":
             return _run_status(settings, getattr(args, "coverage_days", 7))
+        if args.command == "tools":
+            return _run_tools(settings)
+        if args.command == "audit":
+            return _run_audit(settings, args.limit)
         raise ValueError(f"unsupported command: {args.command}")
     except Exception as exc:
         message = str(exc).strip() or type(exc).__name__

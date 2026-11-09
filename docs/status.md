@@ -16,6 +16,9 @@
 - VERIFIED (code: `src/ichnos/playbooks/detection.py`): `run_detection_playbook` creates an evidence timeline and caveats; `run_detection_playbooks` groups detection events by `detection_id` and makes events without an ID separate reports; `render_report` sanitizes output through `_clean`.
 - VERIFIED (code: `src/ichnos/findings/`): deterministic findings rules record evidence IDs, strength, benign alternatives, follow-up, routine-activity notes, and recorder coverage. The baseline downgrades matches without removing findings.
 - VERIFIED (code: `src/ichnos/cli.py`): `ichnos investigate --days 7` runs the findings engine on each Defender detection group or on one window anchor when none are present.
+- VERIFIED (code: `src/ichnos/tools/`): the tool registry describes each capability, target, cost, read-only state, privacy note, parameters, and implementation status. Level 0 reads recorded evidence; level 1 inspects live state; level 2 analyzes a named target; level 3 changes system state. Calls are refused above the configured `granted_level` and planned tools remain unavailable.
+- VERIFIED (code: `src/ichnos/tools/audit.py`, `src/ichnos/store/sqlite_store.py`): every tool-call attempt appends an audit record to the same SQLite database; the public store API exposes append and bounded list reads without update/delete methods.
+- VERIFIED (code: `src/ichnos/cli.py`): `ichnos tools` lists capabilities and permission eligibility; `ichnos audit --limit 20` displays recent tool-call records.
 - Initial findings rules: `av_detection`, `download_source`, `threat_setting_changed`, `persistence_writes`, `log_cleared`, and `recorder_gaps`.
 - VERIFIED (code: `tests/test_playbook.py`): a guard test checks summaries, lineage, the rendered timeline, and raw XML for selected forbidden words/content. It does not check caveats or prove every unsafe change would be caught.
 - TODO (author): record the current `pytest` test count.

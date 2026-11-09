@@ -36,6 +36,7 @@ class Settings:
     downloads_root: Path | str | None = field(default_factory=_default_downloads_root)
     enabled_sources: tuple[str, ...] = field(default_factory=_default_sources)
     warnings: tuple[str, ...] = ()
+    granted_level: int = 0
 
     def __post_init__(self) -> None:
         data_dir = Path(self.data_dir).expanduser().resolve()
@@ -52,6 +53,17 @@ class Settings:
                 Path(self.downloads_root).expanduser(),
             )
         object.__setattr__(self, "enabled_sources", tuple(self.enabled_sources))
+        warnings = list(self.warnings)
+        if isinstance(self.granted_level, bool) or not isinstance(self.granted_level, int):
+            granted_level = 0
+            warnings.append("granted_level must be an integer from 0 to 3; using 0")
+        else:
+            granted_level = min(3, max(0, self.granted_level))
+            if granted_level != self.granted_level:
+                warnings.append(f"granted_level was clamped to {granted_level}")
+        # Higher levels need explicit user opt-in because they inspect live state or change it.
+        object.__setattr__(self, "granted_level", granted_level)
+        object.__setattr__(self, "warnings", tuple(warnings))
 
 
 def load_settings(path: str | Path | None = None) -> Settings:
@@ -125,6 +137,15 @@ def load_settings(path: str | Path | None = None) -> Settings:
         warnings.append("enabled_sources must be a list of non-empty strings; using default")
         enabled_sources = default_sources
 
+    granted_level_value = raw.get("granted_level", 0)
+    if isinstance(granted_level_value, int) and not isinstance(granted_level_value, bool):
+        granted_level = min(3, max(0, granted_level_value))
+        if granted_level != granted_level_value:
+            warnings.append(f"granted_level was clamped to {granted_level}")
+    else:
+        warnings.append("granted_level must be an integer from 0 to 3; using 0")
+        granted_level = 0
+
     return Settings(
         data_dir=data_dir,
         db_path=db_path,
@@ -132,4 +153,5 @@ def load_settings(path: str | Path | None = None) -> Settings:
         downloads_root=downloads_root,
         enabled_sources=enabled_sources,
         warnings=tuple(warnings),
+        granted_level=granted_level,
     )

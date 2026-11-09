@@ -5,6 +5,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from ichnos.schema.event import Event
+from ichnos.tools.audit import ensure_audit_table, params_to_json
 
 # Single canonical UTC wire format: lexicographic order == time order.
 _TS_FMT = "%Y-%m-%dT%H:%M:%S.%fZ"
@@ -69,6 +70,7 @@ class SQLiteStore:
         self._conn = sqlite3.connect(path)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
+        ensure_audit_table(self._conn)
 
     def __enter__(self) -> SQLiteStore:
         return self
@@ -154,6 +156,53 @@ class SQLiteStore:
             _parse_ts(oldest) if oldest is not None else None,
             _parse_ts(newest) if newest is not None else None,
         )
+
+    def audit_append(self, entry: dict[str, object]) -> None:
+        """Append one bounded tool-call record; this API exposes no mutation path."""
+        params: object = entry.get("params", {})
+        if "params" not in entry and isinstance(entry.get("params_json"), str):
+            try:
+                params = json.loads(entry["params_json"])
+            except (TypeError, json.JSONDecodeError):
+                params = {"unparsed_params": str(entry["params_json"])}
+        self._conn.execute(
+            """INSERT INTO audit_log
+               (time, caller, tool, level, params_json, ok, error, result_count)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                entry["time"],
+                entry["caller"],
+                entry["tool"],
+                entry["level"],
+                params_to_json(params),
+                1 if entry["ok"] else 0,
+                entry.get("error"),
+                entry["result_count"],
+            ),
+        )
+        self._conn.commit()
+
+    def audit_list(self, limit: int = 20) -> list[dict[str, object]]:
+        bounded_limit = max(0, min(int(limit), 1000))
+        rows = self._conn.execute(
+            """SELECT id, time, caller, tool, level, params_json, ok, error, result_count
+               FROM audit_log ORDER BY id DESC LIMIT ?""",
+            (bounded_limit,),
+        ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "time": row["time"],
+                "caller": row["caller"],
+                "tool": row["tool"],
+                "level": row["level"],
+                "params_json": row["params_json"],
+                "ok": bool(row["ok"]),
+                "error": row["error"],
+                "result_count": row["result_count"],
+            }
+            for row in rows
+        ]
 
     def children_of(self, parent_guid: str) -> list[Event]:
         rows = self._conn.execute(
