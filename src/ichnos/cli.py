@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import sqlite3
 import sys
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -176,28 +175,24 @@ def _run_status(settings: Settings, coverage_days: int = 7) -> int:
     coverage_end = datetime.now(timezone.utc)
     coverage_start = coverage_end - timedelta(days=coverage_days)
     with SQLiteStore(str(db_path)) as store:
+        query = Query(store)
         coverage = coverage_for_window(
-            Query(store),
+            query,
             coverage_start,
             coverage_end,
         )
-    with sqlite3.connect(str(db_path)) as connection:
-        categories = connection.execute(
-            "SELECT category, COUNT(*) FROM events GROUP BY category ORDER BY category"
-        ).fetchall()
-        oldest, newest = connection.execute(
-            "SELECT MIN(timestamp), MAX(timestamp) FROM events"
-        ).fetchone()
+        categories = query.category_counts()
+        oldest_dt, newest_dt = query.event_time_bounds()
 
     print(f"Database: {_clean(str(db_path))}")
     print("Events by category:")
     if categories:
         for category, count in categories:
-            print(f"  {_clean(str(category))}: {count}")
+            print(f"  {_clean(category)}: {count}")
     else:
         print("  (none)")
-    print(f"Oldest event: {_clean(oldest) if oldest else '(none)'}")
-    print(f"Newest event: {_clean(newest) if newest else '(none)'}")
+    print(f"Oldest event: {_clean(_format_cli_time(oldest_dt)) if oldest_dt else '(none)'}")
+    print(f"Newest event: {_clean(_format_cli_time(newest_dt)) if newest_dt else '(none)'}")
     sources = ", ".join(_clean(source) for source in settings.enabled_sources)
     print(f"Enabled sources: {sources or '(none)'}")
     print(f"Coverage window: {_clean(_format_cli_time(coverage_start))} to {_clean(_format_cli_time(coverage_end))}")

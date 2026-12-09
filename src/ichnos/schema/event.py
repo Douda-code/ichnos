@@ -33,3 +33,5 @@ class Event:
             raise ValueError("timestamp must be timezone-aware")
         if self.timestamp.utcoffset() != timedelta(0):
             raise ValueError("timestamp must be in UTC timezone")
+        # Copy the outer dict so post-creation mutations on the caller's dict do not alter the Event.
+        object.__setattr__(self, "details", dict(self.details))

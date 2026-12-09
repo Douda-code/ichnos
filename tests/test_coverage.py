@@ -141,3 +141,21 @@ def test_coverage_is_covered_when_no_edge_or_recorder_gap_exists() -> None:
     assert _source(report, "sysmon").status == "covered"
     assert _source(report, "sysmon").events_in_window == 0
 
+
+def test_zone_identifier_coverage_uses_latest_observed_scan_time() -> None:
+    before = BASE - timedelta(hours=1)
+    after = BASE + timedelta(hours=1)
+    stale = [
+        _event("z-old", "zone_identifier", "download_tag", before, {"observed_at_utc": before.isoformat()}),
+        _event("z-new", "zone_identifier", "download_tag", after, {"observed_at_utc": (BASE + timedelta(seconds=10)).isoformat()}),
+    ]
+    stale_report = _source(_report(stale), "zone_identifier")
+    assert stale_report.status == "partial"
+    assert any("newest Zone.Identifier scan" in reason for reason in stale_report.reasons)
+
+    fresh = [
+        _event("z-old", "zone_identifier", "download_tag", before, {"observed_at_utc": before.isoformat()}),
+        _event("z-new", "zone_identifier", "download_tag", after, {"observed_at_utc": after.isoformat()}),
+    ]
+    assert _source(_report(fresh), "zone_identifier").status == "covered"
+

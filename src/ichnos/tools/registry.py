@@ -8,8 +8,8 @@ from ichnos.coverage import coverage_for_window
 from ichnos.findings.engine import run_investigation
 from ichnos.findings.models import Anchor, InvestigationResult
 from ichnos.findings.render import render_investigation
-from ichnos.playbooks.detection import _clean
 from ichnos.query.api import ProcessNode, Query
+from ichnos.sanitize import clean_text, normalize_image
 from ichnos.schema.event import Event
 from ichnos.tools.spec import ParamSpec, ToolResult, ToolSpec
 
@@ -70,7 +70,7 @@ TOOLS: dict[str, ToolSpec] = {
 
 
 def _bound(value: str) -> str:
-    return _clean(value)
+    return clean_text(value)
 
 
 def _event_dict(event: Event) -> dict[str, object]:
@@ -95,7 +95,8 @@ def _event_dict(event: Event) -> dict[str, object]:
 
 
 def _image_name(image: str | None) -> str | None:
-    return PureWindowsPath(image).name if image else None
+    normalized = normalize_image(image)
+    return PureWindowsPath(normalized).name if normalized else None
 
 
 def _command_name(command_line: str | None) -> str | None:

@@ -3,7 +3,6 @@ from __future__ import annotations
 from datetime import timedelta
 from pathlib import PureWindowsPath
 from typing import Callable, TypeAlias
-from urllib.parse import urlsplit
 
 from ichnos.coverage import CoverageReport
 from ichnos.findings.baseline import is_routine
@@ -16,8 +15,8 @@ from ichnos.findings.models import (
     FindingStrength,
     RuleResult,
 )
-from ichnos.playbooks.detection import _clean
 from ichnos.query.api import Query
+from ichnos.sanitize import clean_text, normalize_image, strip_url_secrets
 from ichnos.schema.event import Event
 
 Rule: TypeAlias = Callable[[Query, Anchor, CoverageReport], RuleResult]
@@ -43,7 +42,7 @@ _PERSISTENCE_MARKERS = (
 def bound_text(value: str) -> str:
     """Apply display cleaning and caps without rewriting recorded evidence."""
     # Keep evidence faithful; tests guard Ichnos-authored wording separately.
-    return _clean(value)
+    return clean_text(value)
 
 
 def _coverage_status(coverage: CoverageReport, sources: tuple[str, ...]) -> CoverageStatus:
@@ -266,7 +265,8 @@ def persistence_writes(query: Query, anchor: Anchor, coverage: CoverageReport) -
     for group in sorted(by_target.values(), key=lambda values: (values[0].timestamp, values[0].event_id))[:10]:
         event = min(group, key=lambda item: (item.timestamp, item.event_id))
         routine = is_routine(event)
-        image_name = (event.image or related[0].image or "unknown program").replace("/", "\\").rsplit("\\", 1)[-1]
+        raw_image = normalize_image(event.image) or normalize_image(related[0].image) or "unknown program"
+        image_name = raw_image.replace("/", "\\").rsplit("\\", 1)[-1]
         target = event.details.get("target_object") or "(unknown target)"
         note = f"Matches routine activity: {routine.reason} (source: {routine.source})" if routine else None
         findings.append(
@@ -344,13 +344,8 @@ def recorder_gaps(query: Query, anchor: Anchor, coverage: CoverageReport) -> Rul
 
 
 def _strip_url(value: str) -> str:
-    parsed = urlsplit(value)
-    if not parsed.scheme or not parsed.netloc:
-        return bound_text(value)
-    hostname = parsed.hostname or ""
-    host = f"[{hostname}]" if ":" in hostname else hostname
-    port = f":{parsed.port}" if parsed.port is not None else ""
-    return bound_text(parsed._replace(netloc=host + port, query="", fragment="").geturl())
+    cleaned, _ = strip_url_secrets(value)
+    return bound_text(cleaned)
 
 
 RULES: list[Rule] = [

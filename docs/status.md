@@ -2,9 +2,9 @@
 
 ## What is built
 
-- VERIFIED (code: `src/ichnos/schema/event.py`): `Event` is a frozen dataclass. It requires a timezone-aware timestamp with a zero UTC offset. The freeze is shallow; nested `details` can still be changed.
-- VERIFIED (code: `src/ichnos/store/sqlite_store.py`): `SQLiteStore` has `add`, `add_many`, `add_new`, `get`, and `events_in_window`; it uses parameterized SQL, serializes timestamps as fixed-width UTC text, and exposes insert/read methods without update/delete methods. `add_new` uses `INSERT OR IGNORE` for duplicate suppression.
-- VERIFIED (code: `src/ichnos/query/api.py`): the query layer has `events_in_window`, `events_for_process`, `ancestors`, `process_tree`, `process_for_detection`, `process_end`, `process_for_log_clear`, and `detection_chain`. Detection chains include caveats for missing process matches, sensor-health events, and matching Defender setting changes.
+- VERIFIED (code: `src/ichnos/schema/event.py`): `Event` is a frozen dataclass. It requires a timezone-aware timestamp with a zero UTC offset and copies the outer `details` dict on creation; nested `details` values remain mutable.
+- VERIFIED (code: `src/ichnos/store/sqlite_store.py`): `SQLiteStore` has `add`, `add_many`, `add_new`, `get`, `events_in_window`, `events_for_process`, `events_for_source`, `event_time_bounds`, `category_counts`, and `latest_detail_timestamp`; it uses parameterized SQL, serializes timestamps as fixed-width UTC text, and exposes insert/read methods without update/delete methods. `add_new` uses `INSERT ... ON CONFLICT(event_id) DO NOTHING` so only primary-key duplicates are suppressed.
+- VERIFIED (code: `src/ichnos/query/api.py`): the query layer has `events_in_window`, `events_for_process`, `events_for_source`, `event_time_bounds`, `category_counts`, `latest_detail_timestamp`, `ancestors`, `process_tree`, `process_for_detection`, `process_end`, `process_for_log_clear`, and `detection_chain`. Detection chains include caveats for missing process matches, sensor-health events, and matching Defender setting changes.
 - VERIFIED (code: `src/ichnos/collectors/sysmon.py`): the Sysmon collector parses IDs 1, 3, 4, 5, 11, 12, 13, 15, 22, and 255 into process create/network connect/sensor state/process termination/file/registry/stream/DNS/sensor-health events.
 - VERIFIED (code: `src/ichnos/collectors/defender.py`): the Defender collector parses IDs 1116, 1117, and 5007 into `defender_detection`, `defender_action`, and `defender_config_change`.
 - VERIFIED (code: `src/ichnos/collectors/winlog.py`): the Windows event-log collector queries only Security 1102 and System 104 log-clear records.
@@ -12,8 +12,8 @@
 - VERIFIED (code: `src/ichnos/ingest.py`): `ingest_sysmon`, `ingest_defender`, `ingest_winlog`, and `ingest_download_tags` return ingestion reports; `ingest_all` continues after per-source errors.
 - VERIFIED (code: `src/ichnos/config.py`): frozen `Settings` loads optional TOML overrides, resolves the default database under the Ichnos data directory, and records warnings for invalid values.
 - VERIFIED (code: `src/ichnos/collectors/registry.py`, `src/ichnos/ingest.py`): enabled sources are described in one collector registry; `ingest_all` records per-source errors and continues with remaining sources.
-- VERIFIED (code: `src/ichnos/cli.py`): `ichnos collect`, `ichnos report`, and `ichnos status` provide local human-readable collection, detection reports, and database summaries.
-- VERIFIED (code: `src/ichnos/playbooks/detection.py`): `run_detection_playbook` creates an evidence timeline and caveats; `run_detection_playbooks` groups detection events by `detection_id` and makes events without an ID separate reports; `render_report` sanitizes output through `_clean`.
+- VERIFIED (code: `src/ichnos/cli.py`): `ichnos collect`, `ichnos report`, and `ichnos status` provide local human-readable collection, detection reports, and database summaries through `Query`.
+- VERIFIED (code: `src/ichnos/playbooks/detection.py`, `src/ichnos/sanitize.py`): `run_detection_playbook` creates an evidence timeline and caveats; `run_detection_playbooks` groups detection events by `detection_id` and makes events without an ID separate reports; `render_report` sanitizes output through `clean_text`/`_clean`, and `TimelineEntry.source` preserves `event.source`.
 - VERIFIED (code: `src/ichnos/findings/`): deterministic findings rules record evidence IDs, strength, benign alternatives, follow-up, routine-activity notes, and recorder coverage. The baseline downgrades matches without removing findings.
 - VERIFIED (code: `src/ichnos/cli.py`): `ichnos investigate --days 7` runs the findings engine on each Defender detection group or on one window anchor when none are present.
 - VERIFIED (code: `src/ichnos/tools/`): the tool registry describes each capability, target, cost, read-only state, privacy note, parameters, and implementation status. Level 0 reads recorded evidence; level 1 inspects live state; level 2 analyzes a named target; level 3 changes system state. Calls are refused above the configured `granted_level` and planned tools remain unavailable.
@@ -21,7 +21,7 @@
 - VERIFIED (code: `src/ichnos/cli.py`): `ichnos tools` lists capabilities and permission eligibility; `ichnos audit --limit 20` displays recent tool-call records.
 - Initial findings rules: `av_detection`, `download_source`, `threat_setting_changed`, `persistence_writes`, `log_cleared`, and `recorder_gaps`.
 - VERIFIED (code: `tests/test_playbook.py`): a guard test checks summaries, lineage, the rendered timeline, and raw XML for selected forbidden words/content. It does not check caveats or prove every unsafe change would be caught.
-- TODO (author): record the current `pytest` test count.
+- VERIFIED (tests): `python -m pytest -q` passes 140 tests.
 
 ## What is in progress
 
@@ -52,8 +52,8 @@ Browser-history parsers are moved to Phase 2 as optional plugins; Chromium famil
 - VERIFIED (data): Sysmon can omit events because of its active configuration, queue drops, and circular log retention. “No event” does not establish that an action did not occur.
 - VERIFIED (code: `src/ichnos/collectors/sysmon.py`): the parser currently supports IDs 1, 3, 4, 5, 11, 12, 13, 15, 22, and 255. Other IDs are counted as unsupported by ingest.
 - VERIFIED (data): browser name lookups may not appear as Sysmon ID 22 events; observed network events identify destination addresses, and `DestinationHostname` was a reverse lookup rather than the requested name.
-- VERIFIED (data): a short-lived network event can have `Image` equal to `<unknown process>`. TODO (author): make downstream tools treat this as missing identity, not as an image path.
-- VERIFIED (code: `src/ichnos/store/sqlite_store.py`): `INSERT OR IGNORE` can suppress any SQLite constraint failure, not just duplicate primary keys; inspect the reported duplicate count accordingly.
+- VERIFIED (code: `src/ichnos/sanitize.py`, `src/ichnos/collectors/sysmon.py`, `src/ichnos/playbooks/detection.py`): `<unknown process>` in Sysmon `Image`/`ParentImage` is normalized to `None` (missing identity) at parse time and in downstream playbook/tool/baseline consumers.
+- VERIFIED (code: `src/ichnos/store/sqlite_store.py`): `add_new` uses `INSERT ... ON CONFLICT(event_id) DO NOTHING`, so non-duplicate constraint errors are no longer silently counted as duplicates.
 - VERIFIED (code: `src/ichnos/collectors/sysmon.py`, `src/ichnos/collectors/defender.py`): collector output retains raw XML, which can contain sensitive data. The playbook avoids printing raw XML, but the database is not protected by a hash chain or encryption.
 - TODO (author): add any further limitations established by current lab runs.
 

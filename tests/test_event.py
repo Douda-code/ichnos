@@ -1,17 +1,45 @@
-from datetime import datetime, timezone
-from src.ichnos.schema.event import Event
+from __future__ import annotations
 
-ts = datetime.now(timezone.utc)
-print(ts.tzinfo)         # should show UTC
-print(ts.utcoffset())    # should show 0:00:00
+from datetime import datetime, timedelta, timezone
 
-e = Event(
-    event_id="1",
-    timestamp=datetime.now(timezone.utc),
-    host="PC1",
-    source="sysmon",
-    source_event_id=1,
-    category="process_create",
-)
+import pytest
 
-print(e)
+from ichnos.schema.event import Event
+
+
+def test_event_requires_utc_timestamp() -> None:
+    with pytest.raises(ValueError, match="timezone-aware"):
+        Event(
+            event_id="naive",
+            timestamp=datetime(2026, 11, 1, 12, 0, 0),
+            host="PC1",
+            source="sysmon",
+            source_event_id=1,
+            category="process_create",
+        )
+
+    plus_one = timezone(timedelta(hours=1))
+    with pytest.raises(ValueError, match="UTC"):
+        Event(
+            event_id="offset",
+            timestamp=datetime(2026, 11, 1, 12, 0, 0, tzinfo=plus_one),
+            host="PC1",
+            source="sysmon",
+            source_event_id=1,
+            category="process_create",
+        )
+
+
+def test_event_copies_details_dict_on_creation() -> None:
+    payload = {"key": "original"}
+    event = Event(
+        event_id="copy",
+        timestamp=datetime(2026, 11, 1, 12, 0, 0, tzinfo=timezone.utc),
+        host="PC1",
+        source="sysmon",
+        source_event_id=1,
+        category="process_create",
+        details=payload,
+    )
+    payload["key"] = "mutated"
+    assert event.details == {"key": "original"}

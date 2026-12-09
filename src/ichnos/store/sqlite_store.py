@@ -52,12 +52,7 @@ _INSERT = (
     " parent_image, file_hash, pid, details, raw)"
     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
-_INSERT_OR_IGNORE = (
-    "INSERT OR IGNORE INTO events (event_id, timestamp, host, source, category,"
-    " source_event_id, process_guid, image, command_line, user, parent_guid,"
-    " parent_image, file_hash, pid, details, raw)"
-    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-)
+_INSERT_NEW = _INSERT + " ON CONFLICT(event_id) DO NOTHING"
 _COLS = (
     "event_id, timestamp, host, source, category, source_event_id,"
     " process_guid, image, command_line, user, parent_guid, parent_image,"
@@ -103,7 +98,7 @@ class SQLiteStore:
         """
         rows = [self._event_to_row(e) for e in events]
         with self._conn:
-            cursor = self._conn.executemany(_INSERT_OR_IGNORE, rows)
+            cursor = self._conn.executemany(_INSERT_NEW, rows)
             count = cursor.rowcount
         return count, len(rows) - count
 
@@ -146,16 +141,47 @@ class SQLiteStore:
         ).fetchall()
         return [self._row_to_event(r) for r in rows]
 
-    def event_time_bounds(self, source: str) -> tuple[datetime | None, datetime | None]:
-        row = self._conn.execute(
-            "SELECT MIN(timestamp), MAX(timestamp) FROM events WHERE source = ?",
-            (source,),
-        ).fetchone()
+    def event_time_bounds(self, source: str | None = None) -> tuple[datetime | None, datetime | None]:
+        if source is None:
+            row = self._conn.execute("SELECT MIN(timestamp), MAX(timestamp) FROM events").fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT MIN(timestamp), MAX(timestamp) FROM events WHERE source = ?",
+                (source,),
+            ).fetchone()
         oldest, newest = row[0], row[1]
         return (
             _parse_ts(oldest) if oldest is not None else None,
             _parse_ts(newest) if newest is not None else None,
         )
+
+    def category_counts(self) -> list[tuple[str, int]]:
+        rows = self._conn.execute(
+            "SELECT category, COUNT(*) FROM events GROUP BY category ORDER BY category"
+        ).fetchall()
+        return [(str(row[0]), int(row[1])) for row in rows]
+
+    def latest_detail_timestamp(self, source: str, detail_key: str) -> datetime | None:
+        if not detail_key.isidentifier():
+            raise ValueError(f"invalid detail_key: {detail_key!r}")
+        json_path = f"$.{detail_key}"
+        rows = self._conn.execute(
+            "SELECT DISTINCT json_extract(details, ?) FROM events"
+            " WHERE source = ? AND json_extract(details, ?) IS NOT NULL",
+            (json_path, source, json_path),
+        ).fetchall()
+        parsed: list[datetime] = []
+        for row in rows:
+            value = row[0]
+            if not isinstance(value, str) or not value:
+                continue
+            try:
+                dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                continue
+            if dt.tzinfo is not None and dt.utcoffset() == timedelta(0):
+                parsed.append(dt)
+        return max(parsed, default=None)
 
     def audit_append(self, entry: dict[str, object]) -> None:
         """Append one bounded tool-call record; this API exposes no mutation path."""

@@ -41,9 +41,17 @@ class Query:
     def events_for_source(self, source: str) -> list[Event]:
         return self._store.events_for_source(source)
 
-    def event_time_bounds(self, source: str) -> tuple[datetime | None, datetime | None]:
-        """Return the oldest and newest stored event times for one source."""
+    def event_time_bounds(self, source: str | None = None) -> tuple[datetime | None, datetime | None]:
+        """Return the oldest and newest stored event times for one source or all events."""
         return self._store.event_time_bounds(source)
+
+    def category_counts(self) -> list[tuple[str, int]]:
+        """Return sorted (category, count) pairs for stored events."""
+        return self._store.category_counts()
+
+    def latest_detail_timestamp(self, source: str, detail_key: str) -> datetime | None:
+        """Return the newest UTC timestamp stored under one JSON details key for a source."""
+        return self._store.latest_detail_timestamp(source, detail_key)
 
     def process_end(self, process_guid: str) -> Event | None:
         """Return the earliest recorded termination, if one exists.

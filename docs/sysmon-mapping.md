@@ -8,6 +8,8 @@ This document describes the supported Sysmon IDs as implemented in `src/ichnos/c
 | --- | --- | --- |
 | 1 | `process_create` | Process creation event. Parses `Hashes`, `CommandLine`, parent process metadata, and process fields. |
 | 3 | `network_connect` | Network connection; stores common process fields and event-specific details. |
+| 4 | `sensor_state` | Sysmon service state (`State`, `Version`, `SchemaVersion`, `service_process_id`); no user process fields populated. |
+| 5 | `process_terminate` | Process termination (`ProcessGuid` required); stores optional `RuleName`. |
 | 11 | `file_create` | File creation; stores `TargetFilename` and process fields. |
 | 12 | `registry_change` | Registry change; records `EventType`, `TargetObject`, optional `RuleName`. No `Details` for this event ID. |
 | 13 | `registry_set` | Registry set value; records `EventType`, `TargetObject`, optional `RuleName`, and `Details` as `value_data` with truncation flag. |
@@ -83,12 +85,12 @@ This document describes the supported Sysmon IDs as implemented in `src/ichnos/c
 
 ## Not yet supported
 
-- IDs 2, 4, 5, 8, 10, 14, and other Sysmon event IDs not in the `parse_sysmon_xml` category map.
-- The project does not yet implement a larger classifier or coverage-gap report for missing Sysmon data.
+- IDs 2, 8, 10, 14, 16, 23, and other Sysmon event IDs not in the `parse_sysmon_xml` category map.
 
 ## Current parser and identity notes
 
-- VERIFIED (code: `src/ichnos/collectors/sysmon.py`): the complete current category map is 1 `process_create`, 3 `network_connect`, 11 `file_create`, 12 `registry_change`, 13 `registry_set`, 15 `file_stream`, 22 `dns_query`, and 255 `sensor_health`.
+- VERIFIED (code: `src/ichnos/collectors/sysmon.py`): the complete current category map is 1 `process_create`, 3 `network_connect`, 4 `sensor_state`, 5 `process_terminate`, 11 `file_create`, 12 `registry_change`, 13 `registry_set`, 15 `file_stream`, 22 `dns_query`, and 255 `sensor_health`.
+- VERIFIED (code: `src/ichnos/sanitize.py`, `src/ichnos/collectors/sysmon.py`): `<unknown process>` in `Image` or `ParentImage` is normalized to `None`.
 - VERIFIED (code: `src/ichnos/collectors/sysmon.py`): `event_id` has the form `sysmon:<Computer>:<EventRecordID>:<sanitised SystemTime>`. The collector removes all non-alphanumeric characters from the raw `TimeCreated/@SystemTime` value. The same raw event yields the same ID; a repeated record number with a different log time yields a different ID.
 - VERIFIED (code: `src/ichnos/collectors/sysmon.py`): parser `Event.timestamp` normally uses event-data `UtcTime`. When parsed log `SystemTime` differs by more than 30 seconds, it uses log time instead. `details["logged_at_utc"]` is the parsed log timestamp; on a large skew, `details["sysmon_utc_time"]` retains original event-data time, `details["clock_skew_seconds"]` contains rounded skew text, and `details["timestamp_source"]` is `log_time`. Otherwise `timestamp_source` is `sysmon_utc_time`.
 - VERIFIED (code: `src/ichnos/collectors/sysmon.py`): event 1 may add `MD5` and `IMPHASH`; event 15 may add `target_file`, `stream_name`, `stream_sha256`, `zone_id`, `referrer_url`, `host_url`, and `host_url_query_stripped`; events 12/13 use `event_type`, `target_object`, and optional `rule_name`; event 13 uses `value_data` and `value_data_truncated`; event 255 uses `sysmon_error_id` and `description`. These keys are conditional on source fields being present.

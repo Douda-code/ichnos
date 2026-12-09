@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ichnos.sanitize import normalize_image
 from ichnos.schema.event import Event
 
 
@@ -40,9 +41,9 @@ BASELINE = (
 
 def is_routine(event: Event) -> BaselineEntry | None:
     image_names = {
-        _file_name(value).casefold()
+        _file_name(normalized).casefold()
         for value in (event.image, event.parent_image)
-        if value
+        if (normalized := normalize_image(value)) is not None
     }
     target = (event.details.get("target_object") or "").casefold()
     for entry in BASELINE:

@@ -117,3 +117,54 @@ def test_events_in_window_rejects_naive_datetime() -> None:
     with SQLiteStore() as store:
         with pytest.raises(ValueError):
             store.events_in_window(start, end)
+
+
+def test_add_many_rolls_back_whole_batch_on_duplicate() -> None:
+    ts = _ts(2026, 3, 1)
+    first = _minimal("first", ts)
+    duplicate = _minimal("first", ts, source_event_id=2)
+    second = _minimal("second", _ts(2026, 3, 1, micro=1))
+    with SQLiteStore() as store:
+        store.add(first)
+        with pytest.raises(sqlite3.IntegrityError):
+            store.add_many([second, duplicate])
+        assert store.get("second") is None
+        assert store.category_counts() == [("process_create", 1)]
+
+
+def test_store_summary_and_latest_detail_timestamp() -> None:
+    t1 = _ts(2026, 5, 1, 10, 0)
+    t2 = _ts(2026, 5, 2, 10, 0)
+    z1 = _minimal(
+        "z1",
+        t1,
+        source="zone_identifier",
+        category="download_tag",
+        details={"observed_at_utc": "2026-05-01T11:00:00.000000Z"},
+    )
+    z2 = _minimal(
+        "z2",
+        t1,
+        source="zone_identifier",
+        category="download_tag",
+        details={"observed_at_utc": "2026-05-03T12:00:00.000000Z"},
+    )
+    z_bad = _minimal(
+        "z-bad",
+        t2,
+        source="zone_identifier",
+        category="download_tag",
+        details={"observed_at_utc": "not-a-timestamp"},
+    )
+    with SQLiteStore() as store:
+        assert store.event_time_bounds() == (None, None)
+        assert store.category_counts() == []
+        store.add_many([z1, z2, z_bad])
+        assert store.category_counts() == [("download_tag", 3)]
+        assert store.event_time_bounds() == (t1, t2)
+        assert store.latest_detail_timestamp("zone_identifier", "observed_at_utc") == datetime(
+            2026, 5, 3, 12, 0, tzinfo=timezone.utc
+        )
+        assert store.latest_detail_timestamp("sysmon", "observed_at_utc") is None
+        with pytest.raises(ValueError, match="detail_key"):
+            store.latest_detail_timestamp("zone_identifier", "bad.key")

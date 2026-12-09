@@ -5,10 +5,10 @@ from datetime import datetime, timedelta
 from ichnos.config import Settings
 from ichnos.query.api import Query
 from ichnos.store.sqlite_store import SQLiteStore
+from ichnos.sanitize import clean_text as _clean
 from ichnos.tools.audit import params_to_json, utc_now_text
 from ichnos.tools.registry import HANDLERS, TOOLS
 from ichnos.tools.spec import ParamSpec, ToolResult
-from ichnos.playbooks.detection import _clean
 
 
 class _ParameterError(ValueError):

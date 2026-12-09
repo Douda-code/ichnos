@@ -4,9 +4,9 @@ import re
 import subprocess
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlsplit, urlunsplit
 
 from ichnos.collectors.sysmon import ReadResult, _require, _split_event_xml
+from ichnos.sanitize import strip_url_secrets
 from ichnos.schema.event import Event
 
 _NS = "http://schemas.microsoft.com/win/2004/08/events/event"
@@ -232,7 +232,7 @@ def _parse_path_details(path_text: str) -> tuple[int | None, dict[str, str]]:
                     details["file_path"] = file_path
                 if len(web_parts) > 1:
                     url_value = web_parts[1]
-                    clean_url, stripped = _strip_url_query_and_fragment(url_value)
+                    clean_url, stripped = strip_url_secrets(url_value)
                     details["source_url"] = clean_url
                     if stripped:
                         details["source_url_query_stripped"] = "true"
@@ -254,25 +254,8 @@ def _parse_path_details(path_text: str) -> tuple[int | None, dict[str, str]]:
 
     if matched:
         return pid, details
-    return pid, {"path": _strip_query_fragment(path_text)[:500]}
-
-
-def _strip_url_query_and_fragment(url: str) -> tuple[str, bool]:
-    parsed = urlsplit(url)
-    if not parsed.scheme and not parsed.netloc and not parsed.path:
-        return url, False
-    if not parsed.query and not parsed.fragment:
-        return url, False
-    cleaned = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
-    return cleaned, True
-
-
-def _strip_query_fragment(value: str) -> str:
-    if "?" in value:
-        return value.split("?", 1)[0]
-    if "#" in value:
-        return value.split("#", 1)[0]
-    return value
+    cleaned_fallback = path_text.split("?", 1)[0].split("#", 1)[0]
+    return pid, {"path": cleaned_fallback[:500]}
 
 
 def _parse_filetime(raw_value: str) -> str | None:

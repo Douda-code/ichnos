@@ -5,8 +5,8 @@ import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from urllib.parse import urlsplit, urlunsplit
 
+from ichnos.sanitize import normalize_image, parse_zone_fields
 from ichnos.schema.event import Event
 
 _NS = "http://schemas.microsoft.com/win/2004/08/events/event"
@@ -36,7 +36,6 @@ _EVENT1_TOP = frozenset(
     }
 )
 _COMMON_TOP = frozenset({"ProcessGuid", "ProcessId", "Image", "User"})
-_ZONE_FIELDS_RE = re.compile(r"(ZoneId|ReferrerUrl|HostUrl)=(\S*)")
 
 
 @dataclass(frozen=True)
@@ -77,7 +76,7 @@ def parse_sysmon_xml(xml: str) -> Event | None:
 
     process_guid = fields.get("ProcessGuid")
     pid = _optional_int(fields.get("ProcessId"), "ProcessId")
-    image = fields.get("Image")
+    image = normalize_image(fields.get("Image"))
     user = fields.get("User")
     command_line: str | None = None
     parent_guid: str | None = None
@@ -114,7 +113,7 @@ def parse_sysmon_xml(xml: str) -> Event | None:
     elif sysmon_id == 1:
         command_line = fields.get("CommandLine")
         parent_guid = fields.get("ParentProcessGuid")
-        parent_image = fields.get("ParentImage")
+        parent_image = normalize_image(fields.get("ParentImage"))
         md5, sha256, imp = _split_hashes(fields.get("Hashes", ""))
         file_hash = sha256 or None
         details = _details_from(fields, _EVENT1_TOP | {"Hashes"})
@@ -374,38 +373,9 @@ def _split_target_stream(path: str) -> tuple[str, str | None]:
     return path[:stream_sep], path[stream_sep + 1 :] or None
 
 
-def _strip_url_secrets(url: str) -> tuple[str, bool]:
-    if url == "":
-        return "", False
-    parts = urlsplit(url)
-    sanitized = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
-    removed = parts.query != "" or parts.fragment != ""
-    return sanitized, removed
-
-
 def _apply_event15_contents(details: dict[str, str], contents: str) -> None:
     if "[ZoneTransfer]" not in contents:
         if contents != "":
             details["contents"] = contents[:500]
         return
-
-    zone_fields = {key: value for key, value in _ZONE_FIELDS_RE.findall(contents)}
-    zone_id = zone_fields.get("ZoneId")
-    if zone_id is not None:
-        details["zone_id"] = zone_id
-
-    stripped_any = False
-    referrer = zone_fields.get("ReferrerUrl")
-    if referrer is not None:
-        referrer_clean, referrer_stripped = _strip_url_secrets(referrer)
-        details["referrer_url"] = referrer_clean
-        stripped_any = stripped_any or referrer_stripped
-
-    host = zone_fields.get("HostUrl")
-    if host is not None:
-        host_clean, host_stripped = _strip_url_secrets(host)
-        details["host_url"] = host_clean
-        stripped_any = stripped_any or host_stripped
-
-    if stripped_any:
-        details["host_url_query_stripped"] = "true"
+    details.update(parse_zone_fields(contents, stripped_flag_key="host_url_query_stripped"))

@@ -284,10 +284,9 @@ Done when: action approval/reversal, local privacy defaults, integrity checks, i
 
 Files changed: `docs/plan.md`, `docs/references.md`, `docs/status.md`.
 
-### Prompt/code contradictions and implementation gaps
+### Built vs. remaining gaps (synced with code)
 
-- The requested download-tag scan is not implemented: the Sysmon collector parses matching event 15 records, but does not scan the Downloads folder or arbitrary files.
-- Sysmon IDs 4 and 5 and Security/System IDs 1102 and 104 are not currently parsed. Security 5156/5154 are also not collected or parsed.
-- No live psutil snapshot, service/task collector, findings engine, coverage service, event hash chain, or protective mode is implemented. These remain roadmap items.
-- Existing browser network reporting groups by program filename and time, as described in the prompt; it does not attribute a connection to an exact process instance or reveal the queried name.
-- The existing Phase 1.5 roadmap bundled a browser-history collector among next steps; this update marks it moved to Phase 2 as an optional plugin, in line with the new system-first decision.
+- IMPLEMENTED: Zone.Identifier download-tag scan (`src/ichnos/collectors/download_tags.py`), Sysmon IDs 4 & 5 (`src/ichnos/collectors/sysmon.py`), Security/System log-clear collectors 1102 & 104 (`src/ichnos/collectors/winlog.py`), coverage service (`src/ichnos/coverage.py`), deterministic findings engine and baseline (`src/ichnos/findings/`), and L0 tool registry + audit log (`src/ichnos/tools/`).
+- REMAINING: live `psutil` snapshot (L1), services and scheduled tasks collectors, Security 5156/5154 Filtering Platform events, active Sysmon config-hash recording, event/audit hash chain, L2/L3 tools, and scenario answer-key evaluation.
+- VERIFIED (code: `src/ichnos/playbooks/detection.py`): browser network reporting groups by program filename and time, and states that it does not attribute a connection to an exact process instance or reveal the queried name.
+- Browser-history parsers remain in Phase 2 as optional plugins, in line with the system-first decision.

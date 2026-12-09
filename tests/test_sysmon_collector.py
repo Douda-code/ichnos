@@ -615,3 +615,31 @@ def test_read_sysmon_events_read_result_and_subprocess_encoding() -> None:
     assert run.call_args.kwargs["encoding"] == "utf-8"
     assert run.call_args.kwargs["errors"] == "replace"
     assert run.call_args.kwargs["timeout"] == 30
+
+
+def test_unknown_process_image_normalized_to_none() -> None:
+    net_body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 20:42:04.921"),
+            _data("ProcessGuid", "{00000000-0000-0000-0000-000000000000}"),
+            _data("Image", "&lt;unknown process&gt;"),
+            _data("DestinationIp", "10.0.0.5"),
+            _data("DestinationPort", "443"),
+        ]
+    )
+    net_event = parse_sysmon_xml(_wrap(3, 10, net_body))
+    assert net_event is not None
+    assert net_event.image is None
+
+    proc_body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 20:42:05.921"),
+            _data("ProcessGuid", "{proc-1}"),
+            _data("Image", r"C:\Tools\app.exe"),
+            _data("ParentImage", " &lt;Unknown Process&gt; "),
+        ]
+    )
+    proc_event = parse_sysmon_xml(_wrap(1, 11, proc_body))
+    assert proc_event is not None
+    assert proc_event.image == r"C:\Tools\app.exe"
+    assert proc_event.parent_image is None

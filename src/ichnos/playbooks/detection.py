@@ -2,17 +2,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
 from urllib.parse import urlsplit
 
 from ichnos.query.api import Query
+from ichnos.sanitize import clean_text, normalize_image
 from ichnos.schema.event import Event
 
 
 @dataclass(frozen=True)
 class TimelineEntry:
     timestamp: datetime
-    source: Literal["sysmon", "defender"]
+    source: str
     kind: str
     summary: str
     event_id: str
@@ -30,7 +30,7 @@ def run_detection_playbook(query: Query, detection: Event) -> Report:
     chain = query.detection_chain(detection)
 
     lineage = _build_lineage(query, chain.process)
-    process_lineage = tuple(ev.image or "<unknown image>" for ev in lineage)
+    process_lineage = tuple(normalize_image(ev.image) or "<unknown image>" for ev in lineage)
 
     caveats: list[str] = list(chain.caveats)
     if _lineage_incomplete(chain.process, query):
@@ -80,12 +80,13 @@ def run_detection_playbook(query: Query, detection: Event) -> Report:
                     dns_evidence_count += 1
 
         process_names = {
-            _image_file_name(value).casefold()
+            _image_file_name(normalized).casefold()
             for value in (
                 chain.process.image if chain.process is not None else None,
                 chain.process.parent_image if chain.process is not None else None,
             )
-            if value and _image_file_name(value)
+            if (normalized := normalize_image(value)) is not None
+            and _image_file_name(normalized)
         }
         if process_names:
             net_events = query.events_in_window(
@@ -95,8 +96,8 @@ def run_detection_playbook(query: Query, detection: Event) -> Report:
             )
             matched = [
                 ev for ev in net_events
-                if ev.image
-                and _image_file_name(ev.image).casefold() in process_names
+                if (normalized := normalize_image(ev.image)) is not None
+                and _image_file_name(normalized).casefold() in process_names
             ]
             network_groups = _network_activity_entries(matched)
             entries.extend(network_groups)
@@ -233,7 +234,7 @@ def _lineage_incomplete(query_process: Event | None, query: Query) -> bool:
 def _entry_from_event(event: Event) -> TimelineEntry:
     return TimelineEntry(
         timestamp=event.timestamp,
-        source="defender" if event.source == "defender" else "sysmon",
+        source=event.source,
         kind=event.category,
         summary=_summary_for(event),
         event_id=event.event_id,
@@ -324,9 +325,9 @@ def _summary_for(event: Event) -> str:
         return f"Defender took action on {threat}: {action}"
 
     if event.category == "process_create":
-        image = _clean_field(event.image or "(unknown image)")
+        image = _clean_field(normalize_image(event.image) or "(unknown image)")
         pid = "?" if event.pid is None else str(event.pid)
-        parent = _clean_field(event.parent_image or "(unknown parent)")
+        parent = _clean_field(normalize_image(event.parent_image) or "(unknown parent)")
         cmd = _clean_field(event.command_line or "", max_len=120)
         if cmd:
             return f"Process started: {image} (pid {pid}, parent {parent}, cmd {cmd})"
@@ -370,22 +371,11 @@ def _summary_for(event: Event) -> str:
 
 
 def _clean(text: str) -> str:
-    # Event-derived strings are attacker-controlled. We normalize control characters
-    # and length so reports are safe to display to people or pass into downstream tooling/LLMs.
-    normalized = "".join(" " if (ord(ch) < 32 or ord(ch) == 127) else ch for ch in text)
-    normalized = " ".join(normalized.split())
-    if len(normalized) <= 300:
-        return normalized
-    return normalized[:297] + "..."
+    return clean_text(text)
 
 
 def _clean_field(text: str, max_len: int = 300) -> str:
-    cleaned = _clean(text)
-    if len(cleaned) <= max_len:
-        return cleaned
-    if max_len <= 3:
-        return cleaned[:max_len]
-    return cleaned[: max_len - 3] + "..."
+    return clean_text(text, max_len=max_len)
 
 
 def _download_host(detection: Event) -> str | None:

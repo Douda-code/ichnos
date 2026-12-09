@@ -32,25 +32,25 @@ def utc_now_text() -> str:
 
 def clean_audit_value(value: Any, seen: set[int] | None = None, depth: int = 0) -> Any:
     """Make nested parameter values JSON-safe and bound every text field."""
-    from ichnos.playbooks.detection import _clean
+    from ichnos.sanitize import clean_text
 
     if depth >= 10:
         return "[depth limited]"
     active = set() if seen is None else seen
     if isinstance(value, str):
-        return _clean(value)[:200]
+        return clean_text(value, max_len=200)
     if isinstance(value, datetime):
         return value.isoformat(timespec="microseconds")[:200]
     if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, float):
-        return value if math.isfinite(value) else _clean(str(value))[:200]
+        return value if math.isfinite(value) else clean_text(str(value), max_len=200)
     if isinstance(value, dict):
         if id(value) in active:
             return "[circular value]"
         active.add(id(value))
         result = {
-            _clean(str(key))[:200]: clean_audit_value(item, active, depth + 1)
+            clean_text(str(key), max_len=200): clean_audit_value(item, active, depth + 1)
             for key, item in list(value.items())[:200]
         }
         active.remove(id(value))
@@ -62,7 +62,7 @@ def clean_audit_value(value: Any, seen: set[int] | None = None, depth: int = 0) 
         result = [clean_audit_value(item, active, depth + 1) for item in value[:200]]
         active.remove(id(value))
         return result
-    return _clean(type(value).__name__)[:200]
+    return clean_text(type(value).__name__, max_len=200)
 
 
 def params_to_json(params: object) -> str:

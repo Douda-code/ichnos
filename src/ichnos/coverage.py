@@ -145,12 +145,7 @@ def coverage_for_window(
                     f"The window includes the newest stored {source} event at {_format_time(newest)}."
                 )
             if source == "zone_identifier":
-                scan_times = [
-                    scan_time
-                    for event in query.events_for_source(source)
-                    if (scan_time := _parse_time(event.details.get("observed_at_utc"))) is not None
-                ]
-                newest_scan = max(scan_times, default=None)
+                newest_scan = query.latest_detail_timestamp(source, "observed_at_utc")
                 if newest_scan is not None and newest_scan < end:
                     reasons.append(
                         f"The newest Zone.Identifier scan was at {_format_time(newest_scan)}, before the window ended."
@@ -203,15 +198,3 @@ def _unique_events(events: list[Event]) -> list[Event]:
 
 def _format_time(value: datetime) -> str:
     return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
-def _parse_time(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
-        return None
-    return parsed

@@ -684,3 +684,57 @@ def test_run_detection_playbook_non_defender_event_raises() -> None:
     with SQLiteStore() as store:
         with pytest.raises(ValueError):
             run_detection_playbook(Query(store), non_defender)
+
+
+def test_unknown_process_image_is_treated_as_missing_in_playbook() -> None:
+    from ichnos.playbooks.detection import _entry_from_event
+
+    proc = _event(
+        "sys-pc",
+        category="process_create",
+        source="sysmon",
+        source_event_id=1,
+        timestamp=_ts(0),
+        process_guid="{proc}",
+        parent_guid="{parent}",
+        parent_image="<unknown process>",
+        pid=200,
+        image="<unknown process>",
+    )
+    detection = _event(
+        "def-1116",
+        category="defender_detection",
+        source="defender",
+        source_event_id=1116,
+        timestamp=_ts(2),
+        pid=200,
+        details={
+            "detection_id": "det-unknown",
+            "threat_name": "Test:Win32/Sample",
+            "process_start_utc": "2026-10-25T21:52:00.000Z",
+        },
+    )
+    net_unknown = _event(
+        "sys-net-unk",
+        category="network_connect",
+        source="sysmon",
+        source_event_id=3,
+        timestamp=_ts(1),
+        image="<unknown process>",
+        details={"DestinationIp": "198.51.100.2", "DestinationPort": "443"},
+    )
+    with SQLiteStore() as store:
+        store.add_many([proc, detection, net_unknown])
+        report = run_detection_playbook(Query(store), detection)
+
+    assert report.process_lineage == ("<unknown image>",)
+    assert not any(entry.kind == "network_activity" for entry in report.entries)
+
+    winlog_ev = _event(
+        "win-1",
+        category="log_cleared",
+        source="windows_eventlog",
+        source_event_id=1102,
+        timestamp=_ts(5),
+    )
+    assert _entry_from_event(winlog_ev).source == "windows_eventlog"

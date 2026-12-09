@@ -3,12 +3,11 @@ from __future__ import annotations
 import hashlib
 import os
 import platform
-import re
 import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from urllib.parse import urlsplit, urlunsplit
 
+from ichnos.sanitize import parse_zone_fields
 from ichnos.schema.event import Event
 
 _MAX_STREAM_CHARS = 4096
@@ -21,7 +20,6 @@ _DEFAULT_EXTENSIONS = frozenset(
         ".one", ".pdf",
     }
 )
-_ZONE_FIELDS_RE = re.compile(r"(ZoneId|ReferrerUrl|HostUrl)=(\S*)")
 
 
 @dataclass(frozen=True)
@@ -35,34 +33,7 @@ class DownloadTagResult:
 
 def parse_zone_identifier(text: str) -> dict[str, str]:
     """Parse the useful, secret-stripped fields from a Zone.Identifier stream."""
-    bounded = text[:_MAX_STREAM_CHARS]
-    if "[ZoneTransfer]" not in bounded:
-        return {}
-
-    fields = {key: value for key, value in _ZONE_FIELDS_RE.findall(bounded)}
-    result: dict[str, str] = {}
-    if "ZoneId" in fields:
-        result["zone_id"] = fields["ZoneId"]
-
-    stripped_any = False
-    for source_key, result_key in (
-        ("ReferrerUrl", "referrer_url"),
-        ("HostUrl", "host_url"),
-    ):
-        value = fields.get(source_key)
-        if value is None:
-            continue
-        try:
-            result[result_key] = _strip_url_secrets(value)
-            stripped_any |= "?" in value or "#" in value
-        except ValueError:
-            # Malformed IPv6/URL text should not prevent any other fields being used.
-            result[result_key] = value.split("?", 1)[0].split("#", 1)[0]
-            stripped_any |= "?" in value or "#" in value
-
-    if stripped_any:
-        result["url_query_stripped"] = "true"
-    return result
+    return parse_zone_fields(text[:_MAX_STREAM_CHARS], stripped_flag_key="url_query_stripped")
 
 
 def read_download_tags(
@@ -195,15 +166,3 @@ def _is_reparse_point(file_stat: os.stat_result) -> bool:
 
 def _iso_utc(value: datetime) -> str:
     return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
-def _strip_url_secrets(value: str) -> str:
-    parsed = urlsplit(value)
-    hostname = parsed.hostname
-    if hostname is None:
-        netloc = ""
-    else:
-        host = f"[{hostname}]" if ":" in hostname else hostname
-        port = f":{parsed.port}" if parsed.port is not None else ""
-        netloc = host + port
-    return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
