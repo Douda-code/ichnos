@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from inspect import Parameter, signature
 from typing import Callable
 
+from ichnos.collectors.wfp import WFP_HIGH_VOLUME_DISCLOSURE
 from ichnos.config import Settings
 from ichnos.ingest import (
     IngestReport,
@@ -12,6 +13,7 @@ from ichnos.ingest import (
     ingest_scheduled_tasks,
     ingest_services,
     ingest_sysmon,
+    ingest_wfp,
     ingest_winlog,
 )
 from ichnos.store.sqlite_store import SQLiteStore
@@ -24,6 +26,7 @@ class CollectorSpec:
     requires_admin: bool
     privacy_note: str
     ingest: Callable[[SQLiteStore, Settings], IngestReport]
+    opt_in: bool = False
 
 
 def _configured_ingest(function: Callable[..., IngestReport]) -> Callable[[SQLiteStore, Settings], IngestReport]:
@@ -92,8 +95,16 @@ COLLECTORS: dict[str, CollectorSpec] = {
         privacy_note="Reads scheduled task XML definitions, actions, triggers, and run accounts.",
         ingest=_configured_ingest(ingest_scheduled_tasks),
     ),
+    "filtering_platform": CollectorSpec(
+        name="filtering_platform",
+        description="Security 5156/5154 Filtering Platform connection events (opt-in; high volume)",
+        requires_admin=True,
+        privacy_note=WFP_HIGH_VOLUME_DISCLOSURE,
+        ingest=lambda store, settings: ingest_wfp(store, max_events=settings.max_events, opt_in=True),
+        opt_in=True,
+    ),
 }
 
 
 def available_sources() -> tuple[str, ...]:
-    return tuple(COLLECTORS)
+    return tuple(name for name, spec in COLLECTORS.items() if not spec.opt_in)

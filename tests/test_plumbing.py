@@ -73,7 +73,8 @@ def test_bad_setting_types_fall_back_and_record_warnings(tmp_path: Path) -> None
 
 def test_registry_has_one_entry_per_enabled_source() -> None:
     assert set(available_sources()) == {"sysmon", "defender", "winlog", "download_tags", "services", "scheduled_tasks"}
-    assert set(COLLECTORS) == set(available_sources())
+    assert set(COLLECTORS) == set(available_sources()) | {"filtering_platform"}
+    assert COLLECTORS["filtering_platform"].opt_in is True
     assert all(isinstance(spec, CollectorSpec) for spec in COLLECTORS.values())
     assert all(callable(spec.ingest) for spec in COLLECTORS.values())
 

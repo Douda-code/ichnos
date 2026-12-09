@@ -8,6 +8,7 @@ from ichnos.collectors.download_tags import read_download_tags
 from ichnos.collectors.scheduled_tasks import read_scheduled_task_events
 from ichnos.collectors.services import read_service_events
 from ichnos.collectors.sysmon import ReadResult, read_sysmon_events
+from ichnos.collectors.wfp import read_wfp_events
 from ichnos.collectors.winlog import read_winlog_events
 from ichnos.config import Settings
 from ichnos.store.sqlite_store import SQLiteStore
@@ -113,6 +114,20 @@ def ingest_scheduled_tasks(store: SQLiteStore, max_events: int = 1000) -> Ingest
         malformed_count=len(result.malformed),
         malformed_samples=result.malformed[:5],
         scanned=result.enumerated,
+        errors=result.errors,
+    )
+
+
+def ingest_wfp(store: SQLiteStore, max_events: int = 500, *, opt_in: bool = False) -> IngestReport:
+    """Ingest Security 5156/5154 Filtering Platform records when explicitly opted in."""
+    result = read_wfp_events(max_events=max_events, opt_in=opt_in)
+    inserted, duplicates = store.add_new(result.events)
+    return IngestReport(
+        inserted=inserted,
+        duplicates=duplicates,
+        unsupported=result.unsupported,
+        malformed_count=len(result.malformed),
+        malformed_samples=result.malformed[:5],
         errors=result.errors,
     )
 

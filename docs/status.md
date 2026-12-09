@@ -10,6 +10,7 @@
 - VERIFIED (code: `src/ichnos/collectors/winlog.py`): the Windows event-log collector queries only Security 1102 and System 104 log-clear records.
 - VERIFIED (code: `src/ichnos/collectors/download_tags.py`): the download-tag collector scans eligible top-level files for Zone.Identifier metadata and can optionally hash bounded file contents.
 - VERIFIED (code: `src/ichnos/collectors/services.py`, `src/ichnos/collectors/scheduled_tasks.py`): read-only Windows services (`psutil.win_service_iter`) and scheduled tasks (`schtasks /Query /XML ONE`) collectors enumerate entries into `service_entry` and `scheduled_task` events while reporting permission failures and empty results.
+- VERIFIED (code: `src/ichnos/collectors/wfp.py`, `src/ichnos/collectors/registry.py`): Security Filtering Platform events 5156 (`wfp_connection`) and 5154 (`wfp_listen`) parse device paths, PIDs, directions, addresses, ports, and protocols; `filtering_platform` is opt-in only, discloses high-volume impact, checks `Filtering Platform Connection` audit policy, and provides prior-policy capture/restore helpers.
 - VERIFIED (code: `src/ichnos/ingest.py`): `ingest_sysmon`, `ingest_defender`, `ingest_winlog`, and `ingest_download_tags` return ingestion reports; `ingest_all` continues after per-source errors.
 - VERIFIED (code: `src/ichnos/config.py`): frozen `Settings` loads optional TOML overrides, resolves the default database under the Ichnos data directory, and records warnings for invalid values.
 - VERIFIED (code: `src/ichnos/collectors/registry.py`, `src/ichnos/ingest.py`): enabled sources are described in one collector registry; `ingest_all` records per-source errors and continues with remaining sources.
@@ -23,7 +24,7 @@
 - Initial findings rules: `av_detection`, `download_source`, `threat_setting_changed`, `persistence_writes`, `log_cleared`, and `recorder_gaps`.
 - VERIFIED (code: `tests/test_playbook.py`): a guard test checks summaries, lineage, the rendered timeline, and raw XML for selected forbidden words/content. It does not check caveats or prove every unsafe change would be caught.
 - VERIFIED (code: `src/ichnos/live.py`, `src/ichnos/tools/registry.py`, `src/ichnos/cli.py`): opt-in Level 1 live snapshot (`live_processes`, `live_connections`, `startup_items`, and `ichnos snapshot`) captures bounded, UTC-timestamped snapshots of running processes (`psutil`), network connections/listeners with owning PIDs, and Windows Run/RunOnce/Startup-folder entries while reporting unavailable fields/sources.
-- VERIFIED (tests): `python -m pytest -q` passes 153 tests.
+- VERIFIED (tests): `python -m pytest -q` passes 158 tests.
 
 ## What is in progress
 
@@ -41,9 +42,8 @@
 
 See the detailed order and “done when” criteria in [docs/plan.md](plan.md), Phase 1.5. Remaining sequence:
 
-1. Add Security Filtering Platform events 5156/5154 with explicit audit-policy disclosure.
-2. Extend pivots and validate the findings engine against scenario answer keys.
-3. Build coverage reporting and the hash chain, run a tamper scenario, and add scenarios.
+1. Extend pivots and validate the findings engine against scenario answer keys.
+2. Build coverage reporting and the hash chain, run a tamper scenario, and add scenarios.
 
 Browser-history parsers are moved to Phase 2 as optional plugins; Chromium family first, pending format verification.
 
