@@ -17,7 +17,7 @@ def test_settings_defaults_and_path_resolution(tmp_path: Path) -> None:
     assert settings.data_dir == tmp_path.resolve()
     assert settings.db_path == (tmp_path / "ichnos.db").resolve()
     assert settings.max_events == 5000
-    assert settings.enabled_sources == ("sysmon", "defender", "winlog", "download_tags")
+    assert settings.enabled_sources == ("sysmon", "defender", "winlog", "download_tags", "services", "scheduled_tasks")
     assert settings.warnings == ()
 
 
@@ -64,7 +64,7 @@ def test_bad_setting_types_fall_back_and_record_warnings(tmp_path: Path) -> None
 
     settings = load_settings(config)
     assert settings.max_events == 5000
-    assert settings.enabled_sources == ("sysmon", "defender", "winlog", "download_tags")
+    assert settings.enabled_sources == ("sysmon", "defender", "winlog", "download_tags", "services", "scheduled_tasks")
     assert settings.db_path == (tmp_path / "ichnos.db").resolve()
     assert any("max_events" in warning for warning in settings.warnings)
     assert any("enabled_sources" in warning for warning in settings.warnings)
@@ -72,7 +72,7 @@ def test_bad_setting_types_fall_back_and_record_warnings(tmp_path: Path) -> None
 
 
 def test_registry_has_one_entry_per_enabled_source() -> None:
-    assert set(available_sources()) == {"sysmon", "defender", "winlog", "download_tags"}
+    assert set(available_sources()) == {"sysmon", "defender", "winlog", "download_tags", "services", "scheduled_tasks"}
     assert set(COLLECTORS) == set(available_sources())
     assert all(isinstance(spec, CollectorSpec) for spec in COLLECTORS.values())
     assert all(callable(spec.ingest) for spec in COLLECTORS.values())

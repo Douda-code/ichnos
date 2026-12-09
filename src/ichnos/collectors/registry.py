@@ -5,7 +5,15 @@ from inspect import Parameter, signature
 from typing import Callable
 
 from ichnos.config import Settings
-from ichnos.ingest import IngestReport, ingest_defender, ingest_download_tags, ingest_sysmon, ingest_winlog
+from ichnos.ingest import (
+    IngestReport,
+    ingest_defender,
+    ingest_download_tags,
+    ingest_scheduled_tasks,
+    ingest_services,
+    ingest_sysmon,
+    ingest_winlog,
+)
 from ichnos.store.sqlite_store import SQLiteStore
 
 
@@ -69,6 +77,20 @@ COLLECTORS: dict[str, CollectorSpec] = {
         requires_admin=False,
         privacy_note="Reads download-tag streams and paths; target contents are not read.",
         ingest=_configured_ingest(ingest_download_tags),
+    ),
+    "services": CollectorSpec(
+        name="services",
+        description="Registered Windows services (read-only)",
+        requires_admin=False,
+        privacy_note="Reads service names, binary paths, accounts, start types, and status.",
+        ingest=_configured_ingest(ingest_services),
+    ),
+    "scheduled_tasks": CollectorSpec(
+        name="scheduled_tasks",
+        description="Registered Windows scheduled tasks (read-only)",
+        requires_admin=False,
+        privacy_note="Reads scheduled task XML definitions, actions, triggers, and run accounts.",
+        ingest=_configured_ingest(ingest_scheduled_tasks),
     ),
 }
 

@@ -72,6 +72,12 @@ def _validated_datetime(name: str, value: object) -> datetime:
 def _result_count(data: dict[str, object] | list[object]) -> int:
     if isinstance(data, list):
         return len(data)
+    if isinstance(data.get("connections"), list) or isinstance(data.get("listeners"), list):
+        connections = data.get("connections")
+        listeners = data.get("listeners")
+        return (len(connections) if isinstance(connections, list) else 0) + (
+            len(listeners) if isinstance(listeners, list) else 0
+        )
     for key in ("items", "findings", "sources", "checks"):
         value = data.get(key)
         if isinstance(value, list):

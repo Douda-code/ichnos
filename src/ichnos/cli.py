@@ -18,6 +18,7 @@ from ichnos.query.api import Query
 from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
 from ichnos.tools.registry import TOOLS
+from ichnos.tools.runner import call_tool
 
 
 class _ArgumentParser(argparse.ArgumentParser):
@@ -73,6 +74,15 @@ def _parser() -> argparse.ArgumentParser:
     audit = commands.add_parser("audit", help="show recent tool-call audit records")
     _add_common_options(audit)
     audit.add_argument("--limit", type=_positive_int, default=20, help="number of audit records to show (default: 20)")
+
+    snapshot = commands.add_parser("snapshot", help="capture an opt-in live snapshot of processes, connections, and startup items")
+    _add_common_options(snapshot)
+    snapshot.add_argument("--limit", type=_positive_int, default=200, help="maximum items per section (default: 200)")
+    snapshot.add_argument(
+        "--allow-live",
+        action="store_true",
+        help="explicitly opt in to level 1 live inspection for this command",
+    )
     return parser
 
 
@@ -238,6 +248,136 @@ def _run_audit(settings: Settings, limit: int) -> int:
     return 0
 
 
+def _format_endpoint(address: object, port: object) -> str:
+    addr_text = _clean(str(address)) if address else "*"
+    if port is None:
+        return addr_text
+    return f"{addr_text}:{port}"
+
+
+def _print_snapshot_processes(proc_data: dict[str, object], truncated: bool) -> None:
+    processes = proc_data.get("items", [])
+    if not isinstance(processes, list):
+        return
+    header = f"Processes ({len(processes)} of {proc_data.get('total_observed', len(processes))})"
+    if truncated:
+        header += " [truncated]"
+    print(header)
+    unavailable = proc_data.get("unavailable_fields", [])
+    if unavailable:
+        print(f"  unavailable fields: {_clean(', '.join(str(x) for x in unavailable))}")
+    for item in processes:
+        if not isinstance(item, dict):
+            continue
+        print(
+            f"  pid={item.get('pid')} ppid={item.get('ppid')} "
+            f"name={_clean(str(item.get('name') or '(unknown)'))} "
+            f"exe={_clean(str(item.get('exe') or '(unavailable)'))}"
+        )
+
+
+def _print_snapshot_network(conn_result_ok: bool, conn_error: str | None, conn_data: dict[str, object], truncated: bool) -> None:
+    if not conn_result_ok:
+        print(f"Network snapshot failed: {_clean(conn_error or 'error')}")
+        return
+    connections = conn_data.get("connections", [])
+    listeners = conn_data.get("listeners", [])
+    suffix = " [truncated]" if truncated else ""
+    if conn_data.get("unavailable_reason"):
+        print(f"Network unavailable: {_clean(str(conn_data['unavailable_reason']))}")
+    unavailable = conn_data.get("unavailable_fields", [])
+    if unavailable:
+        print(f"  network unavailable fields: {_clean(', '.join(str(x) for x in unavailable))}")
+
+    conn_count = len(connections) if isinstance(connections, list) else 0
+    print(f"Connections ({conn_count} of {conn_data.get('total_connections', 0)}){suffix}")
+    if isinstance(connections, list):
+        for item in connections:
+            if not isinstance(item, dict):
+                continue
+            local_ep = _format_endpoint(item.get("local_address"), item.get("local_port"))
+            remote_ep = _format_endpoint(item.get("remote_address"), item.get("remote_port"))
+            print(
+                f"  {_clean(str(item.get('protocol') or ''))} {local_ep} -> {remote_ep} "
+                f"status={_clean(str(item.get('status') or ''))} "
+                f"pid={item.get('pid')} proc={_clean(str(item.get('process_name') or '(unavailable)'))}"
+            )
+
+    list_count = len(listeners) if isinstance(listeners, list) else 0
+    print(f"Listeners ({list_count} of {conn_data.get('total_listeners', 0)}){suffix}")
+    if isinstance(listeners, list):
+        for item in listeners:
+            if not isinstance(item, dict):
+                continue
+            local_ep = _format_endpoint(item.get("local_address"), item.get("local_port"))
+            print(
+                f"  {_clean(str(item.get('protocol') or ''))} {local_ep} "
+                f"status={_clean(str(item.get('status') or ''))} "
+                f"pid={item.get('pid')} proc={_clean(str(item.get('process_name') or '(unavailable)'))}"
+            )
+
+
+def _print_snapshot_startup(startup_ok: bool, startup_error: str | None, startup_data: dict[str, object], truncated: bool) -> None:
+    if not startup_ok:
+        print(f"Startup items failed: {_clean(startup_error or 'error')}")
+        return
+    startup_items = startup_data.get("items", [])
+    if not isinstance(startup_items, list):
+        return
+    header = f"Startup items ({len(startup_items)} of {startup_data.get('total_observed', len(startup_items))})"
+    if truncated:
+        header += " [truncated]"
+    print(header)
+    unavail_sources = startup_data.get("unavailable_sources", [])
+    if unavail_sources:
+        formatted = ", ".join(
+            f"{item.get('source')} ({item.get('reason')})"
+            for item in unavail_sources
+            if isinstance(item, dict)
+        )
+        print(f"  unavailable sources: {_clean(formatted)}")
+    for item in startup_items:
+        if not isinstance(item, dict):
+            continue
+        print(
+            f"  [{_clean(str(item.get('scope') or ''))}] {_clean(str(item.get('location') or ''))} | "
+            f"{_clean(str(item.get('name') or ''))} -> {_clean(str(item.get('value') or '(unavailable)'))}"
+        )
+
+
+def _run_snapshot(settings: Settings, limit: int, allow_live: bool) -> int:
+    db_path = _prepare_database(settings)
+    effective = replace(settings, granted_level=max(settings.granted_level, 1)) if allow_live else settings
+    with SQLiteStore(str(db_path)) as store:
+        proc_result = call_tool(store, effective, "live_processes", {"limit": limit}, caller="cli")
+        if not proc_result.ok:
+            if proc_result.error == "needs permission level 1":
+                print(
+                    "error: live snapshot needs permission level 1 "
+                    "(set granted_level = 1 in config.toml or pass --allow-live)",
+                    file=sys.stderr,
+                )
+            else:
+                print(f"error: {_clean(proc_result.error or 'live snapshot failed')}", file=sys.stderr)
+            return 1
+        conn_result = call_tool(store, effective, "live_connections", {"limit": limit}, caller="cli")
+        startup_result = call_tool(store, effective, "startup_items", {"limit": limit}, caller="cli")
+
+    proc_data = proc_result.data if isinstance(proc_result.data, dict) else {}
+    conn_data = conn_result.data if isinstance(conn_result.data, dict) else {}
+    startup_data = startup_result.data if isinstance(startup_result.data, dict) else {}
+
+    snapshot_time = _clean(str(proc_data.get("snapshot_time_utc") or ""))
+    print(f"Live snapshot at {snapshot_time}")
+    if proc_data.get("note"):
+        print(f"Note: {_clean(str(proc_data['note']))}")
+
+    _print_snapshot_processes(proc_data, proc_result.truncated)
+    _print_snapshot_network(conn_result.ok, conn_result.error, conn_data, conn_result.truncated)
+    _print_snapshot_startup(startup_result.ok, startup_result.error, startup_data, startup_result.truncated)
+    return 0
+
+
 def _format_cli_time(value: datetime) -> str:
     return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
@@ -258,6 +398,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_tools(settings)
         if args.command == "audit":
             return _run_audit(settings, args.limit)
+        if args.command == "snapshot":
+            return _run_snapshot(settings, args.limit, args.allow_live)
         raise ValueError(f"unsupported command: {args.command}")
     except Exception as exc:
         message = str(exc).strip() or type(exc).__name__

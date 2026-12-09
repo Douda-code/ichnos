@@ -7,6 +7,9 @@ name = "ichnos"
 version = "0.1.0"
 description = "Event tracking and SQLite storage for Ichnos"
 requires-python = ">=3.12"
+dependencies = [
+    "psutil>=7.0",
+]
 
 [project.scripts]
 ichnos = "ichnos.cli:main"

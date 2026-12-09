@@ -57,9 +57,11 @@ def test_specs_are_valid_and_include_all_planned_tools() -> None:
         assert spec.cost in {"low", "medium", "high"}
         assert isinstance(spec.read_only, bool)
         assert all(param.type in {"str", "int", "float", "datetime"} for param in spec.params)
+    assert all(TOOLS[name].implemented for name in (
+        "live_processes", "live_connections", "startup_items",
+    ))
     assert all(not TOOLS[name].implemented for name in (
-        "live_processes", "live_connections", "startup_items", "scan_download_tags",
-        "hash_file", "signature_check", "yara_scan", "quarantine_file", "end_process",
+        "scan_download_tags", "hash_file", "signature_check", "yara_scan", "quarantine_file", "end_process",
     ))
 
 
@@ -251,4 +253,140 @@ def test_cli_tools_and_audit_commands(tmp_path, capsys) -> None:
     audit_output = capsys.readouterr().out
     assert "caller=test" in audit_output
     assert "tool=events_in_window" in audit_output
+
+
+def test_level_one_live_tools_enforce_opt_in_and_audit_counts(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "ichnos.tools.registry.snapshot_processes",
+        lambda limit=MAX_ITEMS: {
+            "snapshot_time_utc": "2026-12-09T01:15:00.000000Z",
+            "point_in_time": True,
+            "items": [{"pid": 1, "ppid": 0, "name": "init.exe", "exe": None, "unavailable_fields": ["exe"]}],
+            "total_observed": 2,
+            "exited_during_scan": 0,
+            "unavailable_fields": ["exe"],
+            "truncated": limit < 2,
+            "note": "Point-in-time snapshot only.",
+        },
+    )
+    monkeypatch.setattr(
+        "ichnos.tools.registry.snapshot_connections",
+        lambda limit=MAX_ITEMS: {
+            "snapshot_time_utc": "2026-12-09T01:15:00.000000Z",
+            "point_in_time": True,
+            "connections": [{"pid": 1, "process_name": "init.exe", "protocol": "tcp", "status": "ESTABLISHED"}],
+            "listeners": [
+                {"pid": 1, "process_name": "init.exe", "protocol": "tcp", "status": "LISTEN"},
+                {"pid": None, "process_name": None, "protocol": "udp", "status": "NONE"},
+            ],
+            "total_connections": 1,
+            "total_listeners": 2,
+            "unavailable_fields": ["pid", "process_name"],
+            "unavailable_reason": None,
+            "truncated": False,
+            "note": "Point-in-time snapshot only.",
+        },
+    )
+    monkeypatch.setattr(
+        "ichnos.tools.registry.snapshot_startup_items",
+        lambda limit=MAX_ITEMS: {
+            "snapshot_time_utc": "2026-12-09T01:15:00.000000Z",
+            "point_in_time": True,
+            "items": [{"scope": "user", "location": "Run", "kind": "registry", "name": "App", "value": "app.exe"}],
+            "total_observed": 1,
+            "unavailable_sources": [],
+            "unavailable_fields": [],
+            "truncated": False,
+            "note": "Point-in-time snapshot only.",
+        },
+    )
+
+    with SQLiteStore() as store:
+        for tool_name in ("live_processes", "live_connections", "startup_items"):
+            denied = call_tool(store, _settings(tmp_path, 0), tool_name, {})
+            assert not denied.ok
+            assert denied.error == "needs permission level 1"
+
+        proc_res = call_tool(store, _settings(tmp_path, 1), "live_processes", {"limit": 1})
+        conn_res = call_tool(store, _settings(tmp_path, 1), "live_connections", {})
+        startup_res = call_tool(store, _settings(tmp_path, 1), "startup_items", {})
+        bad_limit = call_tool(store, _settings(tmp_path, 1), "live_processes", {"limit": MAX_ITEMS + 1})
+
+        assert proc_res.ok and proc_res.truncated is True
+        assert conn_res.ok and conn_res.truncated is False
+        assert startup_res.ok and startup_res.truncated is False
+        assert not bad_limit.ok and "above" in (bad_limit.error or "")
+
+        entries = _audit(store)
+        counts_by_tool = {entry["tool"]: entry["result_count"] for entry in entries if entry["ok"]}
+        assert counts_by_tool == {
+            "live_processes": 1,
+            "live_connections": 3,
+            "startup_items": 1,
+        }
+
+
+def test_cli_snapshot_requires_opt_in_and_runs_with_allow_live(tmp_path, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        "ichnos.tools.registry.snapshot_processes",
+        lambda limit=MAX_ITEMS: {
+            "snapshot_time_utc": "2026-12-09T01:15:00.000000Z",
+            "point_in_time": True,
+            "items": [{"pid": 10, "ppid": 1, "name": "app.exe", "exe": r"C:\app.exe", "unavailable_fields": []}],
+            "total_observed": 1,
+            "exited_during_scan": 0,
+            "unavailable_fields": [],
+            "truncated": False,
+            "note": "Point-in-time snapshot only.",
+        },
+    )
+    monkeypatch.setattr(
+        "ichnos.tools.registry.snapshot_connections",
+        lambda limit=MAX_ITEMS: {
+            "snapshot_time_utc": "2026-12-09T01:15:00.000000Z",
+            "point_in_time": True,
+            "connections": [],
+            "listeners": [],
+            "total_connections": 0,
+            "total_listeners": 0,
+            "unavailable_fields": ["connections", "listeners"],
+            "unavailable_reason": "AccessDenied",
+            "truncated": False,
+            "note": "Point-in-time snapshot only.",
+        },
+    )
+    monkeypatch.setattr(
+        "ichnos.tools.registry.snapshot_startup_items",
+        lambda limit=MAX_ITEMS: {
+            "snapshot_time_utc": "2026-12-09T01:15:00.000000Z",
+            "point_in_time": True,
+            "items": [],
+            "total_observed": 0,
+            "unavailable_sources": [{"source": "HKLM", "reason": "PermissionError"}],
+            "unavailable_fields": ["registry_run_keys"],
+            "truncated": False,
+            "note": "Point-in-time snapshot only.",
+        },
+    )
+
+    config = tmp_path / "settings.toml"
+    config.write_text("granted_level = 0\n", encoding="utf-8")
+    db = tmp_path / "snap.db"
+
+    assert main(["snapshot", "--db", str(db), "--config", str(config)]) == 1
+    err = capsys.readouterr().err
+    assert "needs permission level 1" in err
+
+    assert main(["snapshot", "--db", str(db), "--config", str(config), "--allow-live"]) == 0
+    out = capsys.readouterr().out
+    assert "Live snapshot at 2026-12-09T01:15:00.000000Z" in out
+    assert "Processes (1 of 1)" in out
+    assert "Network unavailable: AccessDenied" in out
+    assert "unavailable sources: HKLM (PermissionError)" in out
+
+    with SQLiteStore(str(db)) as store:
+        entries = store.audit_list(10)
+        assert len(entries) == 4
+        assert entries[-1]["tool"] == "live_processes" and entries[-1]["ok"] is False
+        assert entries[0]["ok"] is True
 

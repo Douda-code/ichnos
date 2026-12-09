@@ -8,6 +8,7 @@ from ichnos.coverage import coverage_for_window
 from ichnos.findings.engine import run_investigation
 from ichnos.findings.models import Anchor, InvestigationResult
 from ichnos.findings.render import render_investigation
+from ichnos.live import snapshot_connections, snapshot_processes, snapshot_startup_items
 from ichnos.query.api import ProcessNode, Query
 from ichnos.sanitize import clean_text, normalize_image
 from ichnos.schema.event import Event
@@ -57,9 +58,9 @@ TOOLS: dict[str, ToolSpec] = {
         "investigate_window", "Run deterministic findings rules over a UTC time window.", 0, "window", True, "low",
         _WINDOW_PARAMS, True, "Uses stored evidence and does not include raw XML.",
     ),
-    "live_processes": ToolSpec("live_processes", "Inspect a bounded live process snapshot.", 1, "none", True, "medium", (), False, "Would inspect active process names and IDs."),
-    "live_connections": ToolSpec("live_connections", "Inspect a bounded live connection snapshot.", 1, "none", True, "medium", (), False, "Would inspect active network endpoints and owning processes."),
-    "startup_items": ToolSpec("startup_items", "Inspect current startup entries.", 1, "none", True, "medium", (), False, "Would read system and user startup configuration."),
+    "live_processes": ToolSpec("live_processes", "Inspect a bounded live process snapshot.", 1, "none", True, "medium", (_LIST_LIMIT,), True, "Inspects active process names, IDs, executable paths, and users at snapshot time."),
+    "live_connections": ToolSpec("live_connections", "Inspect a bounded live connection snapshot.", 1, "none", True, "medium", (_LIST_LIMIT,), True, "Inspects active network endpoints, listeners, and owning processes at snapshot time."),
+    "startup_items": ToolSpec("startup_items", "Inspect current startup entries.", 1, "none", True, "medium", (_LIST_LIMIT,), True, "Reads system and user startup configuration without executing entries."),
     "scan_download_tags": ToolSpec("scan_download_tags", "Read origin metadata from eligible downloaded files.", 1, "file", True, "medium", (), False, "Would inspect file names and Zone.Identifier metadata in the configured Downloads folder."),
     "hash_file": ToolSpec("hash_file", "Calculate a hash for one named file.", 2, "file", True, "low", (_one("path", max_len=1000),), False, "Would read the named file contents."),
     "signature_check": ToolSpec("signature_check", "Inspect the signature of one named file.", 2, "file", True, "medium", (_one("path", max_len=1000),), False, "Would inspect the named file and signer identity."),
@@ -241,6 +242,21 @@ def _investigate_window(query: Query, params: dict[str, object]) -> tuple[dict[s
     }, truncated
 
 
+def _live_processes(_query: Query, params: dict[str, object]) -> tuple[dict[str, object], bool]:
+    data = snapshot_processes(limit=int(params.get("limit", MAX_ITEMS)))
+    return data, bool(data.pop("truncated", False))
+
+
+def _live_connections(_query: Query, params: dict[str, object]) -> tuple[dict[str, object], bool]:
+    data = snapshot_connections(limit=int(params.get("limit", MAX_ITEMS)))
+    return data, bool(data.pop("truncated", False))
+
+
+def _startup_items(_query: Query, params: dict[str, object]) -> tuple[dict[str, object], bool]:
+    data = snapshot_startup_items(limit=int(params.get("limit", MAX_ITEMS)))
+    return data, bool(data.pop("truncated", False))
+
+
 HANDLERS: dict[str, Callable[[Query, dict[str, object]], tuple[dict[str, object], bool]]] = {
     "events_in_window": _events_in_window,
     "events_for_process": _events_for_process,
@@ -249,4 +265,7 @@ HANDLERS: dict[str, Callable[[Query, dict[str, object]], tuple[dict[str, object]
     "process_end": _process_end,
     "coverage": _coverage,
     "investigate_window": _investigate_window,
+    "live_processes": _live_processes,
+    "live_connections": _live_connections,
+    "startup_items": _startup_items,
 }

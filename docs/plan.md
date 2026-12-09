@@ -65,8 +65,8 @@ Sysmon / Defender logs
 | Microsoft Defender Operational log | Recorded | Built | VERIFIED (code: `src/ichnos/collectors/defender.py`): IDs 1116, 1117, and 5007 are parsed. |
 | Security/System log-clear records (1102/104), Sysmon service state (ID 4), process termination (ID 5), PowerShell events | Recorded | Next | TODO (author): define the exact event channels, audit settings, and field mappings. These sources are not currently parsed. |
 | Browser download history | Leftover artifacts | Next (moved) | TODO (author): choose supported browsers and retention/consent behavior. A history record may add URL context that event logs lack. |
-| Prefetch, Amcache, startup entries, services, scheduled tasks | Leftover artifacts | Later | TODO (author): select artifact parsers and explain each source's coverage and limits. |
-| Live processes and network connections with PID | Live snapshots | Next | DECISION: adopt `psutil` behind Ichnos-owned tools, subject to license review. A snapshot is time-sensitive and does not replace retained event evidence. |
+| Prefetch, Amcache, startup entries, services, scheduled tasks | Leftover artifacts | Partial | VERIFIED (code: `src/ichnos/live.py`, `src/ichnos/collectors/services.py`, `src/ichnos/collectors/scheduled_tasks.py`): startup entries (`startup_items`), Windows services, and scheduled tasks are collected read-only. Prefetch and Amcache remain unbuilt. |
+| Live processes and network connections with PID | Live snapshots | Built (L1) | VERIFIED (pkg: `psutil` 7.2.2, `BSD-3-Clause`; code: `src/ichnos/live.py`): wrapped behind Ichnos-owned L1 tools (`live_processes`, `live_connections`). Point-in-time only and does not replace retained event evidence. |
 | Live startup items | Live snapshots | Later | TODO (author): define how this differs from persistence artifacts collected from disk/registry. |
 
 ### Investigation method: system first, browser last
@@ -108,7 +108,7 @@ DECISION: design now, build later. Distinguish investigation (on demand, anchore
 | --- | --- | --- | --- |
 | Zone.Identifier download tag scan | Leftover artifacts | Next | Browser-agnostic read of files in the user's Downloads folder. Partial: stream events can be collected when configured, but there is no folder scan. Scope and consent are TODO (author). A tag may not exist for an incomplete download; removal is UNVERIFIED. |
 | Security 5156 / 5154 Filtering Platform events | Recorded | Later | Requires explicit audit-policy configuration; high event volume (VERIFIED (doc): see references). 5156 records connection metadata and device-path application identity, not hostname (VERIFIED (doc), secondary). |
-| Live snapshot (processes, connections with owning PID, listeners, startup entries) | Live snapshots | Next | Not built. Point-in-time only; requires consent and clear snapshot timestamp. |
+| Live snapshot (processes, connections with owning PID, listeners, startup entries) | Live snapshots | Built (L1) | VERIFIED (code: `src/ichnos/live.py`, `src/ichnos/tools/registry.py`): opt-in L1 tools (`granted_level >= 1` or `ichnos snapshot --allow-live`) return bounded, UTC-timestamped results and identify unavailable fields/sources. |
 | Browser history parser plugin | Leftover artifacts | Later | Optional and question-driven; history may be cleared. Chromium-family shared format is UNVERIFIED; Firefox may need a distinct adapter. |
 
 ### Open questions
@@ -177,7 +177,7 @@ DECISION: put capabilities behind Ichnos-owned interfaces; do not make external 
 
 | Tool | Possible use | Plan | License / note |
 | --- | --- | --- | --- |
-| psutil | Live processes and connections | DECISION: adopt behind a narrow tool interface | UNVERIFIED: license from memory; TODO (author): verify current license and distribution terms before packaging. |
+| psutil | Live processes and connections | DECISION: adopt behind a narrow tool interface | VERIFIED (pkg: `psutil` 7.2.2): `BSD-3-Clause` license; TODO (author): verify distribution notice requirements before packaging. |
 | YARA | Named-file scans | Later | TODO (author): check the engine, bindings, and ruleset licenses before use. |
 | osquery | Reference for live-inspection tables | Reference only; do not ship | UNVERIFIED: license from memory; verify if the decision changes. |
 | Velociraptor | Reference for Windows artifacts | Reference only; not a dependency | UNVERIFIED: license from memory; verify if the decision changes. |
@@ -286,7 +286,7 @@ Files changed: `docs/plan.md`, `docs/references.md`, `docs/status.md`.
 
 ### Built vs. remaining gaps (synced with code)
 
-- IMPLEMENTED: Zone.Identifier download-tag scan (`src/ichnos/collectors/download_tags.py`), Sysmon IDs 4 & 5 (`src/ichnos/collectors/sysmon.py`), Security/System log-clear collectors 1102 & 104 (`src/ichnos/collectors/winlog.py`), coverage service (`src/ichnos/coverage.py`), deterministic findings engine and baseline (`src/ichnos/findings/`), and L0 tool registry + audit log (`src/ichnos/tools/`).
-- REMAINING: live `psutil` snapshot (L1), services and scheduled tasks collectors, Security 5156/5154 Filtering Platform events, active Sysmon config-hash recording, event/audit hash chain, L2/L3 tools, and scenario answer-key evaluation.
+- IMPLEMENTED: Zone.Identifier download-tag scan (`src/ichnos/collectors/download_tags.py`), Sysmon IDs 4 & 5 (`src/ichnos/collectors/sysmon.py`), Security/System log-clear collectors 1102 & 104 (`src/ichnos/collectors/winlog.py`), services & scheduled tasks collectors (`src/ichnos/collectors/services.py`, `src/ichnos/collectors/scheduled_tasks.py`), coverage service (`src/ichnos/coverage.py`), deterministic findings engine and baseline (`src/ichnos/findings/`), L0/L1 tool registry + audit log (`src/ichnos/tools/`), and opt-in `psutil` + startup live snapshot (`src/ichnos/live.py`, `ichnos snapshot`).
+- REMAINING: Security 5156/5154 Filtering Platform events, active Sysmon config-hash recording, event/audit hash chain, L2/L3 tools, and scenario answer-key evaluation.
 - VERIFIED (code: `src/ichnos/playbooks/detection.py`): browser network reporting groups by program filename and time, and states that it does not attribute a connection to an exact process instance or reveal the queried name.
 - Browser-history parsers remain in Phase 2 as optional plugins, in line with the system-first decision.
