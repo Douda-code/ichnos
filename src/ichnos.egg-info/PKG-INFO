@@ -1,5 +1,0 @@
-Metadata-Version: 2.4
-Name: ichnos
-Version: 0.1.0
-Summary: Event tracking and SQLite storage for Ichnos
-Requires-Python: >=3.12
