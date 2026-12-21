@@ -13,7 +13,10 @@ _OUTCOME_TEXT = {
 
 def render_investigation(result: InvestigationResult) -> str:
     # Tests guard authored wording; display cleaning must preserve evidence terms.
-    lines = ["Outcome", bound_text(_OUTCOME_TEXT[result.outcome]), "", "What was checked"]
+    lines = ["Outcome", bound_text(_OUTCOME_TEXT[result.outcome])]
+    if not result.integrity_ok and result.integrity_note:
+        lines.append(bound_text(result.integrity_note))
+    lines.extend(["", "What was checked"])
     if result.checks:
         for check in result.checks:
             line = f"- {check.checked} Found {check.found}; coverage: {check.coverage_status}."

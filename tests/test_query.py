@@ -192,3 +192,70 @@ def test_process_for_log_clear_rejects_bad_pid_and_wrong_category() -> None:
         assert query.process_for_log_clear(clear) is None
         with pytest.raises(ValueError, match="log_cleared"):
             query.process_for_log_clear(wrong_category)
+
+
+def test_events_for_file_program_and_destination_pivots() -> None:
+    hash_val = "a" * 64
+    proc = _pc("proc", "{p1}", _ts(0), image=r"C:\Users\u\Downloads\7z.exe", file_hash=hash_val)
+    tag = Event(
+        event_id="tag",
+        timestamp=_ts(1),
+        host="h",
+        source="zone_identifier",
+        source_event_id=0,
+        category="download_tag",
+        details={"target_file": r"C:\Users\u\Downloads\7z.exe"},
+    )
+    sys_net = Event(
+        event_id="sys-net",
+        timestamp=_ts(2),
+        host="h",
+        source="sysmon",
+        source_event_id=3,
+        category="network_connect",
+        image=r"C:\Program Files\Browser\browser.exe",
+        details={"DestinationIp": "203.0.113.5", "DestinationPort": "443"},
+    )
+    wfp_net = Event(
+        event_id="wfp-net",
+        timestamp=_ts(3),
+        host="h",
+        source="windows_wfp",
+        source_event_id=5156,
+        category="wfp_connection",
+        image=r"\device\harddiskvolume3\program files\browser\browser.exe",
+        details={"dest_address": "203.0.113.5", "dest_port": "443"},
+    )
+    unk_net = Event(
+        event_id="unk-net",
+        timestamp=_ts(4),
+        host="h",
+        source="sysmon",
+        source_event_id=3,
+        category="network_connect",
+        image="<unknown process>",
+        details={"DestinationIp": "198.51.100.1", "DestinationPort": "80"},
+    )
+
+    with SQLiteStore() as store:
+        store.add_many([proc, tag, sys_net, wfp_net, unk_net])
+        query = Query(store)
+
+        by_path = query.events_for_file(path=r"C:\Users\u\Downloads\7z.exe")
+        assert [ev.event_id for ev in by_path] == ["proc", "tag"]
+        by_name = query.events_for_file(path="7z.exe")
+        assert [ev.event_id for ev in by_name] == ["proc", "tag"]
+        by_hash = query.events_for_file(file_hash=hash_val.upper())
+        assert [ev.event_id for ev in by_hash] == ["proc"]
+
+        by_prog = query.events_for_program("browser.exe", _ts(0), _ts(10))
+        assert [ev.event_id for ev in by_prog] == ["sys-net", "wfp-net"]
+        assert query.events_for_program("<unknown process>", _ts(0), _ts(10)) == []
+
+        by_dest = query.events_for_destination(destination="203.0.113.5", port=443, start=_ts(0), end=_ts(10))
+        assert [ev.event_id for ev in by_dest] == ["sys-net", "wfp-net"]
+
+        with pytest.raises(ValueError):
+            query.events_for_file()
+        with pytest.raises(ValueError):
+            query.events_for_destination(start=_ts(0), end=_ts(10))

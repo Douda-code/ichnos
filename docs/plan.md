@@ -166,7 +166,7 @@ TODO (author): implement a finding record with these fields:
 | --- | --- | --- |
 | 1. Read recorded evidence | Query collected logs and artifacts | VERIFIED (code: `src/ichnos/query/api.py`): Query currently reads stored log events. |
 | 2. Live inspection | Processes, current connections, startup state | TODO (author): add as opt-in read-only tools with a clear snapshot time. |
-| 3. Targeted analysis | Inspect one named file or PID (hash, signature, YARA, hash lookup, memory analysis) | TODO (author): require a named target, hash it before analysis, record tool/version/input hash/time, and bound time and output size. |
+| 3. Targeted analysis | Inspect one named file or PID (hash, signature, YARA, hash lookup, memory analysis) | VERIFIED (code: `src/ichnos/targeted.py`, `src/ichnos/tools/registry.py`): `hash_file`, `signature_check`, and `yara_scan` require a named regular non-symlink file, compute SHA-256 first, bound size/time/output, and record `tool_analysis` events. Optional hash lookup and memory analysis remain planned. |
 | 4. State-changing actions | Quarantine, stop a process, remove a startup entry | DECISION: last phase, off by default, approval for each action, reversible where possible. |
 
 DECISION: every tool describes its name, target, read-only/state-changing status, expected cost, and required permission level. Scope tools to named targets; do not provide “scan everything” as a default. Treat tool output as untrusted text. Use minimal privilege and time/size limits. Record outputs as events with tool name, version, input hash, and time. Anything leaving the device is opt-in and logged. VERIFIED (doc: https://www.rfc-editor.org/rfc/rfc3227.txt): RFC 3227 recommends collecting evidence from volatile to less volatile; DECISION: apply that general ordering to Ichnos tools.
@@ -235,7 +235,7 @@ VERIFIED (code: `src/ichnos/`): schema, store, query, Sysmon and Defender collec
 
 Done when: scenario answer keys identify which questions are answered, partly answered, or missing, with supporting event IDs; the deterministic report works on the lab records.
 
-### Phase 1.5 — Findings and coverage (next)
+### Phase 1.5 — Findings and coverage (done)
 
 Build findings/rules; browser-history collector (moved to Phase 2, optional plugin); Security/System log-clear collectors and Sysmon ID 4; psutil live snapshot; coverage service (oldest record, config hash, sensor gaps); config-hash recording; event hash chain; tamper scenario; and more scenarios (persistence, script run, account change).
 
@@ -286,7 +286,7 @@ Files changed: `docs/plan.md`, `docs/references.md`, `docs/status.md`.
 
 ### Built vs. remaining gaps (synced with code)
 
-- IMPLEMENTED: Zone.Identifier download-tag scan (`src/ichnos/collectors/download_tags.py`), Sysmon IDs 4 & 5 (`src/ichnos/collectors/sysmon.py`), Security/System log-clear collectors 1102 & 104 (`src/ichnos/collectors/winlog.py`), services & scheduled tasks collectors (`src/ichnos/collectors/services.py`, `src/ichnos/collectors/scheduled_tasks.py`), opt-in Security 5156/5154 Filtering Platform collector (`src/ichnos/collectors/wfp.py`), coverage service (`src/ichnos/coverage.py`), deterministic findings engine and baseline (`src/ichnos/findings/`), L0/L1 tool registry + audit log (`src/ichnos/tools/`), and opt-in `psutil` + startup live snapshot (`src/ichnos/live.py`, `ichnos snapshot`).
-- REMAINING: active Sysmon config-hash recording, event/audit hash chain, L2/L3 tools, and scenario answer-key evaluation.
+- IMPLEMENTED: Zone.Identifier download-tag scan (`src/ichnos/collectors/download_tags.py`, `scan_download_tags`), Sysmon IDs 4 & 5 (`src/ichnos/collectors/sysmon.py`), Security/System log-clear collectors 1102 & 104 (`src/ichnos/collectors/winlog.py`), services & scheduled tasks collectors (`src/ichnos/collectors/services.py`, `src/ichnos/collectors/scheduled_tasks.py`), opt-in Security 5156/5154 Filtering Platform collector (`src/ichnos/collectors/wfp.py`), extended query/tool pivots (`events_for_file`, `events_for_program`, `events_for_destination`), coverage service with config-hash drift & collection-run tracking (`src/ichnos/coverage.py`, `src/ichnos/ingest.py`), deterministic findings engine (A–D rules + Step E disclosure + integrity check), baseline, scenario answer-key evaluation (`src/ichnos/findings/scenarios.py`, `docs/scenarios/`), SHA-256 event & audit hash chains + tamper scenario (`src/ichnos/integrity.py`, `tests/test_integrity_tamper.py`), L0/L1/L2 tool registry + audit log (`src/ichnos/tools/`, `src/ichnos/targeted.py`), and opt-in `psutil` + startup live snapshot (`src/ichnos/live.py`, `ichnos snapshot`).
+- REMAINING (Phase 2+): optional hash lookup, optional browser-history plugins, L3 state-changing tools (`quarantine_file`, `end_process`), database encryption at rest, Protective Mode, and optional AI investigator benchmarked against the deterministic baseline.
 - VERIFIED (code: `src/ichnos/playbooks/detection.py`): browser network reporting groups by program filename and time, and states that it does not attribute a connection to an exact process instance or reveal the queried name.
 - Browser-history parsers remain in Phase 2 as optional plugins, in line with the system-first decision.

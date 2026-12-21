@@ -7,7 +7,7 @@ from ichnos.query.api import Query
 from ichnos.store.sqlite_store import SQLiteStore
 from ichnos.sanitize import clean_text as _clean
 from ichnos.tools.audit import params_to_json, utc_now_text
-from ichnos.tools.registry import HANDLERS, TOOLS
+from ichnos.tools.registry import CONTEXT_HANDLERS, HANDLERS, TOOLS
 from ichnos.tools.spec import ParamSpec, ToolResult
 
 
@@ -78,7 +78,7 @@ def _result_count(data: dict[str, object] | list[object]) -> int:
         return (len(connections) if isinstance(connections, list) else 0) + (
             len(listeners) if isinstance(listeners, list) else 0
         )
-    for key in ("items", "findings", "sources", "checks"):
+    for key in ("items", "findings", "sources", "checks", "matches"):
         value = data.get(key)
         if isinstance(value, list):
             return len(value)
@@ -108,9 +108,11 @@ def call_tool(
             if not isinstance(params, dict):
                 raise _ParameterError("params must be an object")
             validated = _validate_params(spec.params, params)
-            handler = HANDLERS[name]
             try:
-                data, truncated = handler(Query(store), validated)
+                if name in HANDLERS:
+                    data, truncated = HANDLERS[name](Query(store), validated)
+                else:
+                    data, truncated = CONTEXT_HANDLERS[name](store, settings, validated)
             except Exception as exc:
                 result = ToolResult(ok=False, error=type(exc).__name__)
             else:

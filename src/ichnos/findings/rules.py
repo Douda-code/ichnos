@@ -168,10 +168,15 @@ def _av_finding(event: Event, action: str, evidence: tuple[str, ...], coverage: 
 def download_source(query: Query, anchor: Anchor, coverage: CoverageReport) -> RuleResult:
     required = ("zone_identifier", "defender")
     detections = [anchor.event] if anchor.kind == "detection" and anchor.event else []
-    if not detections:
+    if not detections and anchor.kind == "window":
         detections = query.events_in_window(anchor.start, anchor.end, category="defender_detection")
     findings: list[Finding] = []
     consulted: list[str] = []
+    cited_tag_ids: set[str] = set()
+    tags = [
+        *query.events_in_window(anchor.start, anchor.end, category="download_tag"),
+        *query.events_in_window(anchor.start, anchor.end, category="file_stream"),
+    ]
     for detection in detections:
         file_path = detection.details.get("file_path") or ""
         file_name = PureWindowsPath(file_path).name
@@ -181,12 +186,12 @@ def download_source(query: Query, anchor: Anchor, coverage: CoverageReport) -> R
         if source_url:
             urls.append(_strip_url(source_url))
             consulted.append("Defender source URL")
-        tags = query.events_in_window(anchor.start, anchor.end, category="download_tag")
         evidence_ids = [detection.event_id]
         for tag in tags:
             target = tag.details.get("target_file") or tag.details.get("file_name") or ""
             if file_name_key and PureWindowsPath(target).name.casefold() == file_name_key:
                 evidence_ids.append(tag.event_id)
+                cited_tag_ids.add(tag.event_id)
                 consulted.append("matching download-tag records")
                 for key in ("host_url", "referrer_url"):
                     if tag.details.get(key):
@@ -205,6 +210,44 @@ def download_source(query: Query, anchor: Anchor, coverage: CoverageReport) -> R
                     "Compare with the browser's own download history.",
                 )
             )
+
+    target_name_cf = PureWindowsPath(anchor.target).name.casefold() if anchor.kind == "file" and anchor.target else ""
+    by_file: dict[str, list[Event]] = {}
+    for tag in tags:
+        if tag.event_id in cited_tag_ids:
+            continue
+        target = tag.details.get("target_file") or tag.details.get("file_name") or ""
+        name = PureWindowsPath(target).name if target else ""
+        if target_name_cf and name.casefold() != target_name_cf:
+            continue
+        if any(tag.details.get(key) for key in ("host_url", "referrer_url")):
+            by_file.setdefault(name.casefold() or tag.event_id, []).append(tag)
+
+    for group in by_file.values():
+        urls = []
+        for item in group:
+            for key in ("host_url", "referrer_url"):
+                if item.details.get(key):
+                    urls.append(_strip_url(item.details[key]))
+        urls = list(dict.fromkeys(url for url in urls if url))
+        if not urls:
+            continue
+        first_target = group[0].details.get("target_file") or group[0].details.get("file_name") or "downloaded file"
+        file_name = PureWindowsPath(first_target).name or first_target
+        consulted.append("download-tag and file-stream records")
+        findings.append(
+            _finding(
+                "download_source",
+                f"Recorded source URLs for {file_name}: {', '.join(urls)}.",
+                tuple(item.event_id for item in group),
+                "weak",
+                ("A download tag can come from any browser or tool and can be removed after download.",),
+                ("zone_identifier",),
+                _coverage_status(coverage, ("zone_identifier",)),
+                "Verify the file hash and compare with browser download history if needed.",
+            )
+        )
+
     checked = "Consulted " + (", ".join(dict.fromkeys(consulted)) if consulted else "Defender source URLs and matching download-tag records") + "."
     return _result("download_source", checked, findings, coverage, required)
 
@@ -343,6 +386,225 @@ def recorder_gaps(query: Query, anchor: Anchor, coverage: CoverageReport) -> Rul
     return _result("recorder_gaps", "Checked Sysmon restart, drop and clear records near the anchor window.", findings, coverage, required)
 
 
+def process_activity(query: Query, anchor: Anchor, coverage: CoverageReport) -> RuleResult:
+    required = ("sysmon",)
+    related = related_processes(query, anchor)[:15]
+    findings: list[Finding] = []
+    status = _coverage_status(coverage, required)
+    if related:
+        evidence: list[str] = []
+        labels: list[str] = []
+        routine_matches: list[str] = []
+        missing_termination = 0
+        for proc in related:
+            evidence.append(proc.event_id)
+            img = normalize_image(proc.image)
+            name = PureWindowsPath(img).name if img else "unknown program"
+            end_event = query.process_end(proc.process_guid) if proc.process_guid else None
+            if end_event is not None:
+                evidence.append(end_event.event_id)
+                labels.append(f"{name} (ended)")
+            else:
+                missing_termination += 1
+                labels.append(name)
+            routine = is_routine(proc)
+            if routine is not None:
+                routine_matches.append(f"{routine.reason} (source: {routine.source})")
+        extra = (
+            " No termination event was recorded for at least one process (it may still be running or termination was not logged)."
+            if missing_termination
+            else ""
+        )
+        routine_note = f"Matches routine activity: {routine_matches[0]}" if len(routine_matches) == len(related) else None
+        findings.append(
+            _finding(
+                "process_activity",
+                f"Recorded processes in anchor scope: {', '.join(dict.fromkeys(labels))}.{extra}",
+                tuple(dict.fromkeys(evidence)),
+                "weak",
+                ("Normal user-initiated programs and installers produce process-creation records.",),
+                required,
+                status,
+                "Check parent lineage and whether any unfamiliar process is still active via a live snapshot.",
+                routine_note,
+            )
+        )
+    return _result("process_activity", "Checked recorded process creation and termination events (Step B).", findings, coverage, required)
+
+
+def network_activity(query: Query, anchor: Anchor, coverage: CoverageReport) -> RuleResult:
+    required = ("sysmon",)
+    net_start = anchor.start - timedelta(seconds=60)
+    net_end = anchor.end + timedelta(seconds=120)
+    related = related_processes(query, anchor)
+    guids = {proc.process_guid for proc in related if proc.process_guid}
+    program_names = {
+        PureWindowsPath(img).name.casefold()
+        for proc in related
+        for img in (normalize_image(proc.image), normalize_image(proc.parent_image))
+        if img
+    }
+
+    matched: dict[str, Event] = {}
+    for guid in guids:
+        for ev in query.events_for_process(guid):
+            if ev.category in {"network_connect", "dns_query", "wfp_connection", "wfp_listen"}:
+                matched[ev.event_id] = ev
+
+    for prog in sorted(program_names):
+        for ev in query.events_for_program(
+            prog,
+            net_start,
+            net_end,
+            categories=("network_connect", "dns_query", "wfp_connection", "wfp_listen"),
+        ):
+            matched.setdefault(ev.event_id, ev)
+
+    if anchor.kind == "window" or not related:
+        for cat in ("network_connect", "dns_query", "wfp_connection", "wfp_listen"):
+            for ev in query.events_in_window(anchor.start, anchor.end, category=cat):
+                matched.setdefault(ev.event_id, ev)
+
+    events = sorted(matched.values(), key=lambda ev: (ev.timestamp, ev.event_id))[:15]
+    findings: list[Finding] = []
+    if events:
+        destinations: list[str] = []
+        has_wfp = False
+        for ev in events:
+            if ev.category in {"wfp_connection", "wfp_listen"}:
+                has_wfp = True
+            dest = (
+                ev.details.get("DestinationHostname")
+                or ev.details.get("DestinationIp")
+                or ev.details.get("QueryName")
+                or ev.details.get("dest_address")
+                or ev.details.get("source_address")
+            )
+            port = ev.details.get("DestinationPort") or ev.details.get("dest_port") or ev.details.get("source_port")
+            if dest:
+                destinations.append(f"{dest}:{port}" if port else str(dest))
+        dest_text = ", ".join(list(dict.fromkeys(destinations))[:8]) or "recorded endpoints"
+        wfp_note = " Includes Security Filtering Platform (5156/5154) metadata." if has_wfp else ""
+        findings.append(
+            _finding(
+                "network_activity",
+                f"Recorded network or DNS activity involving {dest_text} (attribution may be by program name and time; destination hostnames can be reverse lookups).{wfp_note}",
+                tuple(ev.event_id for ev in events),
+                "weak",
+                ("Browsers, updaters, and background services contact servers routinely.",),
+                required,
+                _coverage_status(coverage, required),
+                "Compare destinations with known download URLs or inspect live connections with an opt-in snapshot.",
+            )
+        )
+    return _result("network_activity", "Checked Sysmon network/DNS and Security WFP records (Step C).", findings, coverage, required)
+
+
+def system_changes(query: Query, anchor: Anchor, coverage: CoverageReport) -> RuleResult:
+    required = ("sysmon",)
+    related = related_processes(query, anchor)
+    guids = {proc.process_guid for proc in related if proc.process_guid}
+    end = anchor.end + timedelta(seconds=600)
+
+    file_events = [
+        ev for ev in query.events_in_window(anchor.start, end, category="file_create")
+        if (not guids and anchor.kind == "window") or ev.process_guid in guids
+    ][:15]
+    service_events = query.events_in_window(anchor.start, anchor.end, category="service_entry")[:15]
+    task_events = query.events_in_window(anchor.start, anchor.end, category="scheduled_task")[:15]
+
+    findings: list[Finding] = []
+    status = _coverage_status(coverage, required)
+    if file_events:
+        names = [PureWindowsPath(ev.details.get("TargetFilename") or ev.details.get("target_file") or "file").name for ev in file_events]
+        findings.append(
+            _finding(
+                "system_changes",
+                f"Recorded file creations in anchor scope: {', '.join(list(dict.fromkeys(names))[:8])}.",
+                tuple(ev.event_id for ev in file_events),
+                "weak",
+                ("Installers, browsers, and updaters write files during normal use.",),
+                required,
+                status,
+                "Review file locations and hashes for unexpected executables.",
+            )
+        )
+    if service_events or task_events:
+        combined = [*service_events, *task_events]
+        labels = [
+            ev.details.get("service_name") or ev.details.get("task_name") or ev.category
+            for ev in combined
+        ]
+        findings.append(
+            _finding(
+                "system_changes",
+                f"Recorded services or scheduled tasks: {', '.join(list(dict.fromkeys(str(x) for x in labels))[:8])}.",
+                tuple(ev.event_id for ev in combined[:15]),
+                "weak",
+                ("Standard OS updates and installed software register services and scheduled tasks.",),
+                required,
+                status,
+                "Verify the registered executable paths and trigger accounts.",
+            )
+        )
+    return _result("system_changes", "Checked recorded file creations, services, and scheduled tasks (Step D).", findings, coverage, required)
+
+
+def targeted_analysis_results(query: Query, anchor: Anchor, coverage: CoverageReport) -> RuleResult:
+    required: tuple[str, ...] = ()
+    matches: dict[str, Event] = {}
+    for ev in query.events_in_window(anchor.start, anchor.end, category="tool_analysis"):
+        matches[ev.event_id] = ev
+
+    target_file = None
+    if anchor.kind == "detection" and anchor.event is not None:
+        target_file = anchor.event.details.get("file_path")
+    elif anchor.kind == "file":
+        target_file = anchor.target
+    if isinstance(target_file, str) and target_file.strip():
+        for ev in query.events_for_file(path=target_file):
+            if ev.category == "tool_analysis":
+                matches[ev.event_id] = ev
+
+    findings: list[Finding] = []
+    ordered = sorted(matches.values(), key=lambda ev: (ev.timestamp, ev.event_id))[:15]
+    for ev in ordered:
+        tool_name = str(ev.details.get("tool_name") or "targeted_tool")
+        file_name = str(ev.details.get("file_name") or ev.image or "named file")
+        file_name = PureWindowsPath(file_name).name or file_name
+        input_hash = str(ev.details.get("input_hash") or ev.file_hash or "")
+        hash_short = input_hash[:12] if input_hash else "unknown"
+        if tool_name == "signature_check":
+            sig_status = str(ev.details.get("signature_status") or "unknown")
+            signer = ev.details.get("signer_subject")
+            signer_note = f" ({signer})" if signer else ""
+            claim = f"Targeted signature check on {file_name} (sha256:{hash_short}...): {sig_status}{signer_note}."
+        elif tool_name == "yara_scan":
+            count = ev.details.get("match_count", 0)
+            claim = f"Targeted YARA scan on {file_name} (sha256:{hash_short}...): {count} rule match(es)."
+        else:
+            claim = f"Targeted file hash for {file_name}: sha256:{hash_short}...."
+        findings.append(
+            _finding(
+                "targeted_analysis_results",
+                claim,
+                (ev.event_id,),
+                "weak",
+                ("A valid signature or empty YARA result does not guarantee a file is benign, and an unsigned file can still be legitimate.",),
+                ("targeted_analysis",),
+                "covered",
+                "Compare the file hash and signer against expected software sources.",
+            )
+        )
+    return _result(
+        "targeted_analysis_results",
+        "Checked stored L2 targeted analysis results (hash, signature, YARA).",
+        findings,
+        coverage,
+        required,
+    )
+
+
 def _strip_url(value: str) -> str:
     cleaned, _ = strip_url_secrets(value)
     return bound_text(cleaned)
@@ -355,4 +617,8 @@ RULES: list[Rule] = [
     persistence_writes,
     log_cleared,
     recorder_gaps,
+    process_activity,
+    network_activity,
+    system_changes,
+    targeted_analysis_results,
 ]

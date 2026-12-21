@@ -1,17 +1,35 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 from ichnos.collectors.defender import read_defender_events
 from ichnos.collectors.download_tags import read_download_tags
 from ichnos.collectors.scheduled_tasks import read_scheduled_task_events
 from ichnos.collectors.services import read_service_events
-from ichnos.collectors.sysmon import ReadResult, read_sysmon_events
+from ichnos.collectors.sysmon import ReadResult, read_sysmon_config_identity, read_sysmon_events
 from ichnos.collectors.wfp import read_wfp_events
 from ichnos.collectors.winlog import read_winlog_events
 from ichnos.config import Settings
+from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
+
+_COLLECTOR_TO_EVENT_SOURCE = {
+    "sysmon": "sysmon",
+    "defender": "defender",
+    "winlog": "windows_eventlog",
+    "download_tags": "zone_identifier",
+    "services": "windows_services",
+    "scheduled_tasks": "scheduled_tasks",
+    "filtering_platform": "windows_wfp",
+}
+
+
+def _event_bounds(events: list[Event]) -> tuple[datetime | None, datetime | None]:
+    if not events:
+        return None, None
+    return min(e.timestamp for e in events), max(e.timestamp for e in events)
 
 
 @dataclass(frozen=True)
@@ -25,6 +43,9 @@ class IngestReport:
     tagged: int = 0
     skipped_by_extension: int = 0
     errors: list[str] = field(default_factory=list)
+    config_hash: str | None = None
+    oldest_available: datetime | None = None
+    newest_available: datetime | None = None
 
 
 def ingest_sysmon(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
@@ -36,12 +57,16 @@ def ingest_sysmon(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
     """
     result: ReadResult = read_sysmon_events(max_events=max_events)
     inserted, duplicates = store.add_new(result.events)
+    oldest, newest = _event_bounds(result.events)
     return IngestReport(
         inserted=inserted,
         duplicates=duplicates,
         unsupported=result.unsupported,
         malformed_count=len(result.malformed),
         malformed_samples=result.malformed[:5],
+        config_hash=read_sysmon_config_identity(),
+        oldest_available=oldest,
+        newest_available=newest,
     )
 
 
@@ -49,12 +74,15 @@ def ingest_defender(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
     """Ingest Defender output into the store, reporting what was accepted or skipped."""
     result: ReadResult = read_defender_events(max_events=max_events)
     inserted, duplicates = store.add_new(result.events)
+    oldest, newest = _event_bounds(result.events)
     return IngestReport(
         inserted=inserted,
         duplicates=duplicates,
         unsupported=result.unsupported,
         malformed_count=len(result.malformed),
         malformed_samples=result.malformed[:5],
+        oldest_available=oldest,
+        newest_available=newest,
     )
 
 
@@ -62,6 +90,7 @@ def ingest_download_tags(store: SQLiteStore, root: str, **kwargs: Any) -> Ingest
     """Read download tags from a folder and insert deterministic events."""
     result = read_download_tags(root, **kwargs)
     inserted, duplicates = store.add_new(result.events)
+    oldest, newest = _event_bounds(result.events)
     return IngestReport(
         inserted=inserted,
         duplicates=duplicates,
@@ -72,6 +101,8 @@ def ingest_download_tags(store: SQLiteStore, root: str, **kwargs: Any) -> Ingest
         tagged=result.tagged,
         skipped_by_extension=result.skipped_by_extension,
         errors=result.errors,
+        oldest_available=oldest,
+        newest_available=newest,
     )
 
 
@@ -79,12 +110,15 @@ def ingest_winlog(store: SQLiteStore, max_events: int = 500) -> IngestReport:
     """Ingest narrowly queried Windows log-clear records."""
     result: ReadResult = read_winlog_events(max_events=max_events)
     inserted, duplicates = store.add_new(result.events)
+    oldest, newest = _event_bounds(result.events)
     return IngestReport(
         inserted=inserted,
         duplicates=duplicates,
         unsupported=result.unsupported,
         malformed_count=len(result.malformed),
         malformed_samples=result.malformed[:5],
+        oldest_available=oldest,
+        newest_available=newest,
     )
 
 
@@ -92,6 +126,7 @@ def ingest_services(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
     """Enumerate Windows services in read-only mode and store changed/new entries."""
     result = read_service_events(max_events=max_events)
     inserted, duplicates = store.add_new(result.events)
+    oldest, newest = _event_bounds(result.events)
     return IngestReport(
         inserted=inserted,
         duplicates=duplicates,
@@ -100,6 +135,8 @@ def ingest_services(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
         malformed_samples=[],
         scanned=result.enumerated,
         errors=result.errors,
+        oldest_available=oldest,
+        newest_available=newest,
     )
 
 
@@ -107,6 +144,7 @@ def ingest_scheduled_tasks(store: SQLiteStore, max_events: int = 1000) -> Ingest
     """Enumerate Windows scheduled tasks in read-only mode and store changed/new entries."""
     result = read_scheduled_task_events(max_events=max_events)
     inserted, duplicates = store.add_new(result.events)
+    oldest, newest = _event_bounds(result.events)
     return IngestReport(
         inserted=inserted,
         duplicates=duplicates,
@@ -115,6 +153,8 @@ def ingest_scheduled_tasks(store: SQLiteStore, max_events: int = 1000) -> Ingest
         malformed_samples=result.malformed[:5],
         scanned=result.enumerated,
         errors=result.errors,
+        oldest_available=oldest,
+        newest_available=newest,
     )
 
 
@@ -122,6 +162,7 @@ def ingest_wfp(store: SQLiteStore, max_events: int = 500, *, opt_in: bool = Fals
     """Ingest Security 5156/5154 Filtering Platform records when explicitly opted in."""
     result = read_wfp_events(max_events=max_events, opt_in=opt_in)
     inserted, duplicates = store.add_new(result.events)
+    oldest, newest = _event_bounds(result.events)
     return IngestReport(
         inserted=inserted,
         duplicates=duplicates,
@@ -129,21 +170,58 @@ def ingest_wfp(store: SQLiteStore, max_events: int = 500, *, opt_in: bool = Fals
         malformed_count=len(result.malformed),
         malformed_samples=result.malformed[:5],
         errors=result.errors,
+        oldest_available=oldest,
+        newest_available=newest,
     )
 
 
 def ingest_all(store: SQLiteStore, settings: Settings) -> dict[str, IngestReport | str]:
-    """Run each enabled collector independently so one failure cannot stop others."""
+    """Run each enabled collector independently and record collection-run metadata."""
     from ichnos.collectors.registry import COLLECTORS
 
     results: dict[str, IngestReport | str] = {}
     for source in settings.enabled_sources:
+        collected_at = datetime.now(timezone.utc)
+        event_source = _COLLECTOR_TO_EVENT_SOURCE.get(source, source)
         try:
             spec = COLLECTORS.get(source)
             if spec is None:
-                results[source] = f"Unknown collector source: {source}"
+                err = f"Unknown collector source: {source}"
+                results[source] = err
+                store.record_collection_run(
+                    source=event_source,
+                    collected_at=collected_at,
+                    oldest_available=None,
+                    newest_available=None,
+                    config_hash=None,
+                    inserted=0,
+                    duplicates=0,
+                    errors=[err],
+                )
                 continue
-            results[source] = spec.ingest(store, settings)
+            report = spec.ingest(store, settings)
+            results[source] = report
+            store.record_collection_run(
+                source=event_source,
+                collected_at=collected_at,
+                oldest_available=report.oldest_available,
+                newest_available=report.newest_available,
+                config_hash=report.config_hash,
+                inserted=report.inserted,
+                duplicates=report.duplicates,
+                errors=report.errors,
+            )
         except Exception as exc:
-            results[source] = str(exc) or type(exc).__name__
+            err = str(exc) or type(exc).__name__
+            results[source] = err
+            store.record_collection_run(
+                source=event_source,
+                collected_at=collected_at,
+                oldest_available=None,
+                newest_available=None,
+                config_hash=None,
+                inserted=0,
+                duplicates=0,
+                errors=[err],
+            )
     return results

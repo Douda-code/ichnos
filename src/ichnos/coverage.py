@@ -150,6 +150,25 @@ def coverage_for_window(
                     reasons.append(
                         f"The newest Zone.Identifier scan was at {_format_time(newest_scan)}, before the window ended."
                     )
+
+        config_hash = query.latest_config_hash(source)
+        runs = query.collection_runs(source, limit=10)
+        distinct_hashes = list(
+            dict.fromkeys(
+                str(run["config_hash"])
+                for run in reversed(runs)
+                if run.get("config_hash")
+            )
+        )
+        if len(distinct_hashes) > 1:
+            reasons.append(
+                f"{source} configuration hash changed across collection runs "
+                f"({distinct_hashes[0][:12]} -> {distinct_hashes[-1][:12]})."
+            )
+
+        if oldest is not None and newest is not None and not (
+            end <= oldest - timedelta(seconds=margin) or start >= newest + timedelta(seconds=margin)
+        ):
             status = "partial" if reasons else "covered"
 
         reports.append(
@@ -160,8 +179,7 @@ def coverage_for_window(
                 newest_stored=newest,
                 status=status,
                 reasons=tuple(dict.fromkeys(reasons)),
-                # Sysmon configuration identity is not collected yet.
-                config_hash=None,
+                config_hash=config_hash,
                 events_of_interest=tuple(
                     sorted(interests, key=lambda event: (event.timestamp, event.event_id))
                 ),

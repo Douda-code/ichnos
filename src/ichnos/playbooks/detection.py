@@ -96,7 +96,8 @@ def run_detection_playbook(query: Query, detection: Event) -> Report:
             )
             matched = [
                 ev for ev in net_events
-                if (normalized := normalize_image(ev.image)) is not None
+                if ev.event_id not in seen_entry_ids
+                and (normalized := normalize_image(ev.image)) is not None
                 and _image_file_name(normalized).casefold() in process_names
             ]
             network_groups = _network_activity_entries(matched)
@@ -117,8 +118,11 @@ def run_detection_playbook(query: Query, detection: Event) -> Report:
                 if ev.details.get("target_file") == file_path:
                     add_entry(ev)
 
+    has_network_evidence = bool(network_groups) or any(
+        entry.kind == "network_connect" for entry in entries
+    )
     if evidence_host and dns_evidence_count == 0:
-        if network_groups:
+        if has_network_evidence:
             caveats.append(
                 "Connections are listed by destination address. Sysmon does not record which name was looked up, and a browser may resolve names itself, so the download host cannot be confirmed from these."
             )
@@ -352,7 +356,13 @@ def _summary_for(event: Event) -> str:
         return base
 
     if event.category == "network_connect":
-        host = _clean_field(event.details.get("DestinationHostname") or event.details.get("destination_hostname") or "(unknown host)")
+        host = _clean_field(
+            event.details.get("DestinationHostname")
+            or event.details.get("destination_hostname")
+            or event.details.get("DestinationIp")
+            or event.details.get("destination_ip")
+            or "(unknown host)"
+        )
         port = _clean_field(event.details.get("DestinationPort") or event.details.get("destination_port") or "(unknown port)")
         base = f"Network connect recorded: {host}:{port}"
         if event.details.get("download_evidence_note") == "true":
@@ -366,6 +376,23 @@ def _summary_for(event: Event) -> str:
     if event.category == "file_create":
         target = _clean_field(event.details.get("TargetFilename") or event.details.get("target_file") or "(unknown file)")
         return f"File created: {target}"
+
+    if event.category == "download_tag":
+        target = _clean_field(event.details.get("target_file") or event.details.get("file_name") or "(unknown file)")
+        host_url = _clean_field(event.details.get("host_url") or "")
+        return f"Download tag observed: {target} ({host_url})" if host_url else f"Download tag observed: {target}"
+
+    if event.category in {"wfp_connection", "wfp_listen"}:
+        proto = _clean_field(event.details.get("protocol") or "")
+        addr = _clean_field(event.details.get("dest_address") or event.details.get("source_address") or "(unknown)")
+        port = _clean_field(event.details.get("dest_port") or event.details.get("source_port") or "")
+        endpoint = f"{addr}:{port}" if port else addr
+        return f"Filtering Platform {event.category}: {proto} {endpoint}".strip()
+
+    if event.category == "tool_analysis":
+        tool = _clean_field(event.details.get("tool_name") or "targeted_tool")
+        target = _clean_field(event.details.get("file_name") or event.image or "(unknown)")
+        return f"Targeted analysis ({tool}): {target}"
 
     return f"Recorded event: {event.category}"
 

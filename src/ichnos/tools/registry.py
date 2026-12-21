@@ -4,6 +4,8 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import PureWindowsPath
 
+from ichnos.collectors.download_tags import read_download_tags
+from ichnos.config import Settings
 from ichnos.coverage import coverage_for_window
 from ichnos.findings.engine import run_investigation
 from ichnos.findings.models import Anchor, InvestigationResult
@@ -12,6 +14,8 @@ from ichnos.live import snapshot_connections, snapshot_processes, snapshot_start
 from ichnos.query.api import ProcessNode, Query
 from ichnos.sanitize import clean_text, normalize_image
 from ichnos.schema.event import Event
+from ichnos.store.sqlite_store import SQLiteStore
+from ichnos.targeted import build_targeted_event, hash_file, signature_check, yara_scan
 from ichnos.tools.spec import ParamSpec, ToolResult, ToolSpec
 
 MAX_ITEMS = 200
@@ -50,6 +54,21 @@ TOOLS: dict[str, ToolSpec] = {
         "process_end", "Read the earliest recorded termination for a process GUID.", 0, "process", True, "low",
         _PROCESS_PARAM, True, "No recorded termination does not establish that a process is still running.",
     ),
+    "events_for_file": ToolSpec(
+        "events_for_file", "Pivot to recorded events referencing a file path, filename, or hash.", 0, "file", True, "low",
+        (_one("path", required=False, max_len=1000), _one("file_hash", required=False, max_len=128), _one("start", "datetime", required=False), _one("end", "datetime", required=False), _LIST_LIMIT),
+        True, "File paths and names can identify user documents.",
+    ),
+    "events_for_program": ToolSpec(
+        "events_for_program", "Pivot to recorded events matching a program filename in a UTC window.", 0, "window", True, "low",
+        (_one("program", max_len=260), *_WINDOW_PARAMS, _LIST_LIMIT),
+        True, "Program-name matching is weaker than process-GUID attribution.",
+    ),
+    "events_for_destination": ToolSpec(
+        "events_for_destination", "Pivot to network, DNS, or WFP events matching a destination host/IP or port.", 0, "window", True, "low",
+        (_one("destination", required=False, max_len=260), _one("port", "int", required=False, min=1, max=65535), *_WINDOW_PARAMS, _LIST_LIMIT),
+        True, "Shows connection metadata only; raw XML is never included.",
+    ),
     "coverage": ToolSpec(
         "coverage", "Summarize recorder coverage for a UTC time window.", 0, "window", True, "low",
         _WINDOW_PARAMS, True, "Reports source limits without interpreting event content.",
@@ -61,10 +80,10 @@ TOOLS: dict[str, ToolSpec] = {
     "live_processes": ToolSpec("live_processes", "Inspect a bounded live process snapshot.", 1, "none", True, "medium", (_LIST_LIMIT,), True, "Inspects active process names, IDs, executable paths, and users at snapshot time."),
     "live_connections": ToolSpec("live_connections", "Inspect a bounded live connection snapshot.", 1, "none", True, "medium", (_LIST_LIMIT,), True, "Inspects active network endpoints, listeners, and owning processes at snapshot time."),
     "startup_items": ToolSpec("startup_items", "Inspect current startup entries.", 1, "none", True, "medium", (_LIST_LIMIT,), True, "Reads system and user startup configuration without executing entries."),
-    "scan_download_tags": ToolSpec("scan_download_tags", "Read origin metadata from eligible downloaded files.", 1, "file", True, "medium", (), False, "Would inspect file names and Zone.Identifier metadata in the configured Downloads folder."),
-    "hash_file": ToolSpec("hash_file", "Calculate a hash for one named file.", 2, "file", True, "low", (_one("path", max_len=1000),), False, "Would read the named file contents."),
-    "signature_check": ToolSpec("signature_check", "Inspect the signature of one named file.", 2, "file", True, "medium", (_one("path", max_len=1000),), False, "Would inspect the named file and signer identity."),
-    "yara_scan": ToolSpec("yara_scan", "Scan one named file with an installed rule set.", 2, "file", True, "high", (_one("path", max_len=1000),), False, "Would read the named file contents and matching rule names."),
+    "scan_download_tags": ToolSpec("scan_download_tags", "Read origin metadata from eligible downloaded files.", 1, "file", True, "medium", (_LIST_LIMIT,), True, "Inspects file names and Zone.Identifier metadata in the configured Downloads folder without reading target contents."),
+    "hash_file": ToolSpec("hash_file", "Calculate a hash for one named file.", 2, "file", True, "low", (_one("path", max_len=1000),), True, "Reads the named file contents to calculate its SHA-256 hash."),
+    "signature_check": ToolSpec("signature_check", "Inspect the signature of one named file.", 2, "file", True, "medium", (_one("path", max_len=1000),), True, "Hashes the named file and inspects its Authenticode signer identity."),
+    "yara_scan": ToolSpec("yara_scan", "Scan one named file with an installed rule set.", 2, "file", True, "high", (_one("path", max_len=1000), _one("rule_path", required=False, max_len=1000)), True, "Hashes and scans the named file with a configured YARA rule file, returning matching rule names only."),
     "quarantine_file": ToolSpec("quarantine_file", "Move one named file into quarantine.", 3, "file", False, "medium", (_one("path", max_len=1000),), False, "Would change the named file's location and access."),
     "end_process": ToolSpec("end_process", "End one named process by process ID.", 3, "process", False, "low", (_one("pid", "int", min=1, max=2**31 - 1),), False, "Would stop a running process and alter system state."),
 }
@@ -173,6 +192,33 @@ def _process_end(query: Query, params: dict[str, object]) -> tuple[dict[str, obj
     return {"event": _event_dict(event) if event else None}, bool(event and len(event.details) > MAX_DETAIL_FIELDS)
 
 
+def _events_for_file(query: Query, params: dict[str, object]) -> tuple[dict[str, object], bool]:
+    events = query.events_for_file(
+        path=params.get("path"),  # type: ignore[arg-type]
+        file_hash=params.get("file_hash"),  # type: ignore[arg-type]
+        start=params.get("start"),  # type: ignore[arg-type]
+        end=params.get("end"),  # type: ignore[arg-type]
+    )
+    return _event_list(events, int(params.get("limit", MAX_ITEMS)))
+
+
+def _events_for_program(query: Query, params: dict[str, object]) -> tuple[dict[str, object], bool]:
+    start, end = _window_params(params)
+    events = query.events_for_program(str(params["program"]), start, end)
+    return _event_list(events, int(params.get("limit", MAX_ITEMS)))
+
+
+def _events_for_destination(query: Query, params: dict[str, object]) -> tuple[dict[str, object], bool]:
+    start, end = _window_params(params)
+    events = query.events_for_destination(
+        destination=params.get("destination"),  # type: ignore[arg-type]
+        port=params.get("port"),  # type: ignore[arg-type]
+        start=start,
+        end=end,
+    )
+    return _event_list(events, int(params.get("limit", MAX_ITEMS)))
+
+
 def _coverage(query: Query, params: dict[str, object]) -> tuple[dict[str, object], bool]:
     start, end = _window_params(params)
     report = coverage_for_window(query, start, end)
@@ -257,15 +303,80 @@ def _startup_items(_query: Query, params: dict[str, object]) -> tuple[dict[str, 
     return data, bool(data.pop("truncated", False))
 
 
+def _scan_download_tags(
+    store: SQLiteStore,
+    settings: Settings,
+    params: dict[str, object],
+) -> tuple[dict[str, object], bool]:
+    if settings.downloads_root is None:
+        raise ValueError("downloads_root is not configured")
+    limit = min(MAX_ITEMS, int(params.get("limit", MAX_ITEMS)))
+    result = read_download_tags(str(settings.downloads_root), max_files=settings.max_events)
+    inserted, duplicates = store.add_new(result.events)
+    selected = result.events[:limit]
+    truncated = len(result.events) > limit or any(len(ev.details) > MAX_DETAIL_FIELDS for ev in selected)
+    return {
+        "items": [_event_dict(ev) for ev in selected],
+        "scanned": result.scanned,
+        "tagged": result.tagged,
+        "inserted": inserted,
+        "duplicates": duplicates,
+        "skipped_by_extension": result.skipped_by_extension,
+        "errors": [_bound(err) for err in result.errors[:MAX_ITEMS]],
+    }, truncated
+
+
+def _hash_file(
+    store: SQLiteStore,
+    _settings: Settings,
+    params: dict[str, object],
+) -> tuple[dict[str, object], bool]:
+    data = hash_file(str(params["path"]))
+    store.add_new([build_targeted_event(data)])
+    return data, False
+
+
+def _signature_check(
+    store: SQLiteStore,
+    _settings: Settings,
+    params: dict[str, object],
+) -> tuple[dict[str, object], bool]:
+    data = signature_check(str(params["path"]))
+    store.add_new([build_targeted_event(data)])
+    return data, False
+
+
+def _yara_scan(
+    store: SQLiteStore,
+    settings: Settings,
+    params: dict[str, object],
+) -> tuple[dict[str, object], bool]:
+    raw_rule = params.get("rule_path")
+    rule_path = str(raw_rule) if raw_rule else (str(settings.yara_rules_path) if settings.yara_rules_path else None)
+    data, truncated = yara_scan(str(params["path"]), rule_path=rule_path)
+    store.add_new([build_targeted_event(data)])
+    return data, truncated
+
+
 HANDLERS: dict[str, Callable[[Query, dict[str, object]], tuple[dict[str, object], bool]]] = {
     "events_in_window": _events_in_window,
     "events_for_process": _events_for_process,
     "ancestors": _ancestors,
     "process_tree": _process_tree,
     "process_end": _process_end,
+    "events_for_file": _events_for_file,
+    "events_for_program": _events_for_program,
+    "events_for_destination": _events_for_destination,
     "coverage": _coverage,
     "investigate_window": _investigate_window,
     "live_processes": _live_processes,
     "live_connections": _live_connections,
     "startup_items": _startup_items,
+}
+
+CONTEXT_HANDLERS: dict[str, Callable[[SQLiteStore, Settings, dict[str, object]], tuple[dict[str, object], bool]]] = {
+    "scan_download_tags": _scan_download_tags,
+    "hash_file": _hash_file,
+    "signature_check": _signature_check,
+    "yara_scan": _yara_scan,
 }

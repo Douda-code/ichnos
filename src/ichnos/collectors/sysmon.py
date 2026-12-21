@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import hashlib
 import subprocess
 import re
+import sys
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any
 
 from ichnos.sanitize import normalize_image, parse_zone_fields
 from ichnos.schema.event import Event
@@ -379,3 +383,45 @@ def _apply_event15_contents(details: dict[str, str], contents: str) -> None:
             details["contents"] = contents[:500]
         return
     details.update(parse_zone_fields(contents, stripped_flag_key="host_url_query_stripped"))
+
+
+_SHA256_RE = re.compile(r"\b([A-Fa-f0-9]{64})\b")
+
+
+def read_sysmon_config_identity(
+    *,
+    runner: Callable[..., Any] | None = None,
+    encoding: str = "mbcs",
+) -> str | None:
+    """Return SHA-256 identity of the active Sysmon config via ``sysmon -c``, or None."""
+    if runner is None and sys.platform != "win32":
+        return None
+    run_cmd = runner or subprocess.run
+    for exe in ("sysmon64", "sysmon"):
+        try:
+            proc = run_cmd(
+                [exe, "-c"],
+                capture_output=True,
+                text=True,
+                encoding=encoding,
+                errors="replace",
+                timeout=10,
+                shell=False,
+                check=False,
+            )
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            continue
+        if proc.returncode != 0:
+            continue
+        output = (proc.stdout or "").strip()
+        if not output:
+            continue
+        for line in output.splitlines():
+            if "sha256" in line.casefold():
+                match = _SHA256_RE.search(line)
+                if match:
+                    return match.group(1).upper()
+        normalized = "\n".join(line.strip() for line in output.splitlines() if line.strip())
+        if normalized:
+            return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest().upper()
+    return None

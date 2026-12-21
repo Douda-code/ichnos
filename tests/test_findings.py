@@ -299,11 +299,18 @@ def test_renderer_authored_text_has_no_forbidden_words_and_never_prints_raw_xml(
     clear = event("clear", "windows_eventlog", "log_cleared", 4, pid=99, user="operator",
                   details={"cleared_channel": "Security", "client_pid": "99"})
     net = event("gap", "sysmon", "sensor_health", 5, details={"sysmon_error_id": "QUEUE"})
+    conn = event("conn", "sysmon", "network_connect", 5, image=r"C:\Tools\tool.exe", process_guid="g1",
+                 details={"DestinationIp": "203.0.113.9", "DestinationPort": "443"})
+    file_ev = event("file-c", "sysmon", "file_create", 5, image=r"C:\Tools\tool.exe", process_guid="g1",
+                    details={"TargetFilename": r"C:\Tools\dropped.dll"})
     setting = event("setting", "defender", "defender_config_change", 6,
                     details={"setting": r"ThreatIDDefaultAction\42"})
     tag = event("tag", "zone_identifier", "download_tag", 7,
                 details={"target_file": r"C:\Users\test\Downloads\file.zip", "host_url": "https://example.org/file.zip"})
-    store, query = fixture_query([detection, action, process, reg, clear, net, setting, tag])
+    tool_ev = event("tool-1", "targeted_analysis", "tool_analysis", 8, source_event_id=0,
+                    image=r"C:\Users\test\Downloads\file.zip",
+                    details={"tool_name": "signature_check", "file_name": "file.zip", "input_hash": "a" * 64, "signature_status": "Valid"})
+    store, query = fixture_query([detection, action, process, reg, clear, net, conn, file_ev, setting, tag, tool_ev])
     try:
         result = run_investigation(query, detection_anchor(detection))
         rendered = render_investigation(result).casefold()
@@ -361,4 +368,10 @@ def test_cli_investigate_runs_on_database_with_and_without_detections(tmp_path, 
     output = capsys.readouterr().out
     assert "What was checked" in output
     assert "Limits" in output
+
+    assert main(["investigate", "--days", "7", "--timeline", "--db", str(db)]) == 0
+    timeline_output = capsys.readouterr().out
+    assert "Outcome" in timeline_output
+    assert "Timeline" in timeline_output
+    assert "detection" in timeline_output
 

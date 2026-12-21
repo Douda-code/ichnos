@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import PureWindowsPath
 
+from ichnos.integrity import IntegrityReport
+from ichnos.sanitize import normalize_image
 from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
 
@@ -52,6 +55,117 @@ class Query:
     def latest_detail_timestamp(self, source: str, detail_key: str) -> datetime | None:
         """Return the newest UTC timestamp stored under one JSON details key for a source."""
         return self._store.latest_detail_timestamp(source, detail_key)
+
+    def collection_runs(self, source: str | None = None, limit: int = 20) -> list[dict[str, object]]:
+        """Return recent collection-run metadata records."""
+        return self._store.collection_runs(source, limit)
+
+    def latest_config_hash(self, source: str = "sysmon") -> str | None:
+        """Return the most recently recorded configuration hash for one source."""
+        return self._store.latest_config_hash(source)
+
+    def verify_integrity(self) -> IntegrityReport:
+        """Verify event and audit hash chains without modifying the database."""
+        return self._store.verify_integrity()
+
+    def events_for_file(
+        self,
+        *,
+        path: str | None = None,
+        file_hash: str | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+    ) -> list[Event]:
+        """Pivot to stored events referencing the same file path/name or file hash."""
+        clean_path = (path or "").strip()
+        clean_hash = (file_hash or "").strip().casefold()
+        if not clean_path and not clean_hash:
+            raise ValueError("path or file_hash is required")
+
+        candidates = self._window_or_all(start, end)
+        target_path_cf = clean_path.replace("/", "\\").casefold()
+        target_name_cf = PureWindowsPath(clean_path).name.casefold() if clean_path else ""
+        # Match by filename only when the caller supplied a bare filename without directory separators.
+        bare_name_only = bool(clean_path) and ("\\" not in clean_path and "/" not in clean_path)
+
+        matches: list[Event] = []
+        for event in candidates:
+            if clean_hash and _event_matches_hash(event, clean_hash):
+                matches.append(event)
+                continue
+            if clean_path and _event_matches_file(
+                event,
+                target_path_cf=target_path_cf,
+                target_name_cf=target_name_cf,
+                bare_name_only=bare_name_only,
+            ):
+                matches.append(event)
+        return matches
+
+    def events_for_program(
+        self,
+        program: str,
+        start: datetime,
+        end: datetime,
+        *,
+        categories: tuple[str, ...] | None = None,
+    ) -> list[Event]:
+        """Pivot by normalized program filename within a time window (weaker than process_guid)."""
+        normalized = normalize_image(program)
+        if not normalized:
+            return []
+        target_name = PureWindowsPath(normalized).name.casefold()
+        allowed = set(categories) if categories is not None else None
+        matches: list[Event] = []
+        for event in self.events_in_window(start, end):
+            if allowed is not None and event.category not in allowed:
+                continue
+            event_image = normalize_image(event.image)
+            if event_image and PureWindowsPath(event_image).name.casefold() == target_name:
+                matches.append(event)
+        return matches
+
+    def events_for_destination(
+        self,
+        *,
+        destination: str | None = None,
+        port: int | str | None = None,
+        start: datetime,
+        end: datetime,
+    ) -> list[Event]:
+        """Pivot to network, DNS, or WFP events matching a destination address/host or port."""
+        dest_cf = (destination or "").strip().casefold()
+        port_text = str(port).strip() if port is not None and str(port).strip() else ""
+        if not dest_cf and not port_text:
+            raise ValueError("destination or port is required")
+
+        network_categories = {"network_connect", "dns_query", "wfp_connection", "wfp_listen"}
+        matches: list[Event] = []
+        for event in self.events_in_window(start, end):
+            if event.category not in network_categories:
+                continue
+            if dest_cf and not _event_matches_destination(event, dest_cf):
+                continue
+            if port_text and not _event_matches_port(event, port_text):
+                continue
+            matches.append(event)
+        return matches
+
+    def _window_or_all(
+        self,
+        start: datetime | None,
+        end: datetime | None,
+    ) -> list[Event]:
+        if start is not None and end is not None:
+            return self.events_in_window(start, end)
+        oldest, newest = self.event_time_bounds()
+        if oldest is None or newest is None:
+            return []
+        bound_start = start if start is not None else oldest
+        bound_end = end if end is not None else (newest + timedelta(microseconds=1))
+        if bound_end <= bound_start:
+            return []
+        return self.events_in_window(bound_start, bound_end)
 
     def process_end(self, process_guid: str) -> Event | None:
         """Return the earliest recorded termination, if one exists.
@@ -280,3 +394,59 @@ class Query:
             if ev.category == "process_create":
                 return ev
         return None
+
+
+def _event_matches_hash(event: Event, target_hash_cf: str) -> bool:
+    candidates = (
+        event.file_hash,
+        event.details.get("stream_sha256"),
+        event.details.get("MD5"),
+        event.details.get("IMPHASH"),
+    )
+    return any(isinstance(val, str) and val.strip().casefold() == target_hash_cf for val in candidates)
+
+
+def _event_matches_file(
+    event: Event,
+    *,
+    target_path_cf: str,
+    target_name_cf: str,
+    bare_name_only: bool,
+) -> bool:
+    raw_paths = (
+        normalize_image(event.image),
+        event.details.get("target_file"),
+        event.details.get("TargetFilename"),
+        event.details.get("file_path"),
+        event.details.get("file_name"),
+        event.details.get("path"),
+    )
+    for raw in raw_paths:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        cleaned_cf = raw.strip().replace("/", "\\").casefold()
+        if cleaned_cf == target_path_cf:
+            return True
+        if bare_name_only and PureWindowsPath(cleaned_cf).name == target_name_cf:
+            return True
+    return False
+
+
+def _event_matches_destination(event: Event, dest_cf: str) -> bool:
+    fields = (
+        event.details.get("DestinationIp"),
+        event.details.get("DestinationHostname"),
+        event.details.get("QueryName"),
+        event.details.get("dest_address"),
+        event.details.get("source_address") if event.category == "wfp_listen" else None,
+    )
+    return any(isinstance(val, str) and val.strip().casefold() == dest_cf for val in fields)
+
+
+def _event_matches_port(event: Event, port_text: str) -> bool:
+    fields = (
+        event.details.get("DestinationPort"),
+        event.details.get("dest_port"),
+        event.details.get("source_port") if event.category == "wfp_listen" else None,
+    )
+    return any(val is not None and str(val).strip() == port_text for val in fields)

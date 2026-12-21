@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 def ensure_audit_table(conn: sqlite3.Connection) -> None:
-    """Create the append-only audit table when a store is opened."""
+    """Create or migrate the append-only, hash-chained audit table."""
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS audit_log (
@@ -19,10 +19,18 @@ def ensure_audit_table(conn: sqlite3.Connection) -> None:
             params_json TEXT NOT NULL,
             ok INTEGER NOT NULL,
             error TEXT,
-            result_count INTEGER NOT NULL
+            result_count INTEGER NOT NULL,
+            prev_hash TEXT,
+            entry_hash TEXT
         )
         """
     )
+    existing = {
+        row[1] for row in conn.execute("PRAGMA table_info(audit_log)").fetchall()
+    }
+    for column in ("prev_hash", "entry_hash"):
+        if column not in existing:
+            conn.execute(f"ALTER TABLE audit_log ADD COLUMN {column} TEXT")
     conn.commit()
 
 

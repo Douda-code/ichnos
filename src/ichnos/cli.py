@@ -13,7 +13,13 @@ from ichnos.findings.engine import run_investigation
 from ichnos.findings.models import Anchor
 from ichnos.findings.render import render_investigation
 from ichnos.ingest import IngestReport, ingest_all
-from ichnos.playbooks.detection import _clean, render_report, run_detection_playbooks
+from ichnos.playbooks.detection import (
+    _clean,
+    _entry_from_event,
+    render_report,
+    run_detection_playbook,
+    run_detection_playbooks,
+)
 from ichnos.query.api import Query
 from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
@@ -58,6 +64,11 @@ def _parser() -> argparse.ArgumentParser:
     investigate = commands.add_parser("investigate", help="run deterministic evidence findings")
     _add_common_options(investigate)
     investigate.add_argument("--days", type=_positive_int, default=7, help="lookback window in days (default: 7)")
+    investigate.add_argument(
+        "--timeline",
+        action="store_true",
+        help="also print the chronological timeline of recorded events",
+    )
 
     status = commands.add_parser("status", help="summarize the local event database")
     _add_common_options(status)
@@ -122,6 +133,8 @@ def _run_collect(settings: Settings) -> int:
                 f" scanned={result.scanned} tagged={result.tagged}"
                 f" skipped_by_extension={result.skipped_by_extension}"
             )
+        if result.config_hash:
+            line += f" config_hash={_clean(result.config_hash)}"
         if result.errors:
             line += f" errors={_clean('; '.join(result.errors))}"
         print(line)
@@ -144,7 +157,21 @@ def _run_report(settings: Settings, days: int) -> int:
     return 0
 
 
-def _run_investigate(settings: Settings, days: int) -> int:
+def _render_timeline_lines(entries: Sequence[object]) -> list[str]:
+    lines = ["", "Timeline"]
+    if not entries:
+        lines.append("(no events)")
+        return lines
+    for entry in entries:
+        stamp = entry.timestamp.strftime("%H:%M:%S.%f")[:12]  # type: ignore[attr-defined]
+        lines.append(
+            f"{stamp} UTC  [{_clean(entry.source)}/{_clean(entry.kind)}]  "  # type: ignore[attr-defined]
+            f"{_clean(entry.summary)}  ({_clean(entry.event_id)})"  # type: ignore[attr-defined]
+        )
+    return lines
+
+
+def _run_investigate(settings: Settings, days: int, include_timeline: bool = False) -> int:
     db_path = _prepare_database(settings)
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=days)
@@ -173,10 +200,24 @@ def _run_investigate(settings: Settings, days: int) -> int:
         if not anchors:
             anchors = [Anchor(kind="window", event=None, start=start, end=end)]
         reports = [run_investigation(query, anchor) for anchor in anchors]
+        timelines: list[list[object]] = []
+        if include_timeline:
+            for anchor in anchors:
+                if anchor.kind == "detection" and anchor.event is not None:
+                    timelines.append(list(run_detection_playbook(query, anchor.event).entries))
+                else:
+                    window_events = [
+                        ev for ev in query.events_in_window(anchor.start, anchor.end)
+                        if ev.category != "baseline"
+                    ][:100]
+                    timelines.append([_entry_from_event(ev) for ev in window_events])
     for index, report in enumerate(reports):
         if index:
             print()
         print(render_investigation(report))
+        if include_timeline:
+            for line in _render_timeline_lines(timelines[index]):
+                print(line)
     return 0
 
 
@@ -193,8 +234,11 @@ def _run_status(settings: Settings, coverage_days: int = 7) -> int:
         )
         categories = query.category_counts()
         oldest_dt, newest_dt = query.event_time_bounds()
+        integrity = query.verify_integrity()
 
     print(f"Database: {_clean(str(db_path))}")
+    integrity_label = "verified" if integrity.ok else "EVIDENCE INTEGRITY UNKNOWN"
+    print(f"Integrity: {integrity_label} ({_clean(integrity.summary)})")
     print("Events by category:")
     if categories:
         for category, count in categories:
@@ -212,9 +256,11 @@ def _run_status(settings: Settings, coverage_days: int = 7) -> int:
         line = (
             f"Coverage {source.source}: {source.status}; oldest={oldest}; newest={newest}"
         )
-        if source.reasons:
-            line += f"; reasons={'; '.join(source.reasons)}"
+        if source.config_hash:
+            line += f"; config_hash={source.config_hash}"
         print(_clean(line))
+        for reason in source.reasons:
+            print(f"  note: {_clean(reason)}")
     return 0
 
 
@@ -391,7 +437,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "report":
             return _run_report(settings, args.days)
         if args.command == "investigate":
-            return _run_investigate(settings, args.days)
+            return _run_investigate(settings, args.days, args.timeline)
         if args.command == "status":
             return _run_status(settings, getattr(args, "coverage_days", 7))
         if args.command == "tools":

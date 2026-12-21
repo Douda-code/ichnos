@@ -49,7 +49,13 @@ def run_investigation(
                 )
             )
 
-    if any(finding.rule_id == "av_detection" for finding in findings):
+    integrity = query.verify_integrity()
+    integrity_ok = integrity.ok
+    integrity_note = None if integrity_ok else f"Evidence integrity unknown: {integrity.summary}."
+
+    if not integrity_ok:
+        outcome = "insufficient_evidence"
+    elif any(finding.rule_id == "av_detection" for finding in findings):
         outcome = "av_detection_present"
     elif any(finding.strength == "strong" for finding in findings) or sum(
         finding.strength == "weak" for finding in findings
@@ -60,10 +66,17 @@ def run_investigation(
     else:
         outcome = "insufficient_evidence"
 
+    caveats = list(coverage_caveats(coverage))
+    caveats.append("In-memory inspection (Step E) is not included in stored event logs.")
+    if integrity_note is not None:
+        caveats.insert(0, integrity_note)
+
     return InvestigationResult(
         anchor=anchor,
         findings=tuple(findings),
         checks=tuple(checks),
         outcome=outcome,
-        coverage_caveats=coverage_caveats(coverage),
+        coverage_caveats=tuple(caveats),
+        integrity_ok=integrity_ok,
+        integrity_note=integrity_note,
     )

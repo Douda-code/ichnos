@@ -738,3 +738,49 @@ def test_unknown_process_image_is_treated_as_missing_in_playbook() -> None:
         timestamp=_ts(5),
     )
     assert _entry_from_event(winlog_ev).source == "windows_eventlog"
+
+
+def test_playbook_does_not_duplicate_process_attributed_network_event_and_uses_destination_ip() -> None:
+    proc = _event(
+        "sys-pc-net",
+        category="process_create",
+        source="sysmon",
+        source_event_id=1,
+        timestamp=_ts(0),
+        process_guid="{browser-guid}",
+        pid=200,
+        image=r"C:\Browser\msedge.exe",
+    )
+    net = _event(
+        "sys-net-ip-only",
+        category="network_connect",
+        source="sysmon",
+        source_event_id=3,
+        timestamp=_ts(1),
+        process_guid="{browser-guid}",
+        image=r"C:\Browser\msedge.exe",
+        details={"DestinationIp": "198.51.100.42", "DestinationPort": "443"},
+    )
+    detection = _event(
+        "def-1116-net",
+        category="defender_detection",
+        source="defender",
+        source_event_id=1116,
+        timestamp=_ts(2),
+        pid=200,
+        details={
+            "detection_id": "det-net-dedup",
+            "threat_name": "Test:Win32/Sample",
+            "source_url": "https://cdn.example.test/sample.exe",
+            "process_start_utc": "2026-10-25T21:52:00.000Z",
+        },
+    )
+    with SQLiteStore() as store:
+        store.add_many([proc, net, detection])
+        report = run_detection_playbook(Query(store), detection)
+
+    net_entries = [entry for entry in report.entries if entry.event_id == "sys-net-ip-only"]
+    assert len(net_entries) == 1
+    assert net_entries[0].summary == "Network connect recorded: 198.51.100.42:443"
+    assert not any("No network event from this program" in caveat for caveat in report.caveats)
+    assert any("Connections are listed by destination address" in caveat for caveat in report.caveats)

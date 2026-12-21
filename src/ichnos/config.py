@@ -37,6 +37,7 @@ class Settings:
     enabled_sources: tuple[str, ...] = field(default_factory=_default_sources)
     warnings: tuple[str, ...] = ()
     granted_level: int = 0
+    yara_rules_path: Path | str | None = None
 
     def __post_init__(self) -> None:
         data_dir = Path(self.data_dir).expanduser().resolve()
@@ -63,6 +64,11 @@ class Settings:
                 warnings.append(f"granted_level was clamped to {granted_level}")
         # Higher levels need explicit user opt-in because they inspect live state or change it.
         object.__setattr__(self, "granted_level", granted_level)
+        if self.yara_rules_path is not None:
+            yara_path = Path(self.yara_rules_path).expanduser()
+            if not yara_path.is_absolute():
+                yara_path = data_dir / yara_path
+            object.__setattr__(self, "yara_rules_path", yara_path)
         object.__setattr__(self, "warnings", tuple(warnings))
 
 
@@ -146,6 +152,18 @@ def load_settings(path: str | Path | None = None) -> Settings:
         warnings.append("granted_level must be an integer from 0 to 3; using 0")
         granted_level = 0
 
+    if "yara_rules_path" not in raw or raw["yara_rules_path"] is None:
+        yara_rules_path: Path | None = None
+    else:
+        yara_value = raw["yara_rules_path"]
+        if isinstance(yara_value, str) and yara_value.strip():
+            yara_rules_path = Path(yara_value).expanduser()
+            if not yara_rules_path.is_absolute():
+                yara_rules_path = base_dir / yara_rules_path
+        else:
+            warnings.append("yara_rules_path must be a non-empty string or None; ignoring")
+            yara_rules_path = None
+
     return Settings(
         data_dir=data_dir,
         db_path=db_path,
@@ -154,4 +172,5 @@ def load_settings(path: str | Path | None = None) -> Settings:
         enabled_sources=enabled_sources,
         warnings=tuple(warnings),
         granted_level=granted_level,
+        yara_rules_path=yara_rules_path,
     )

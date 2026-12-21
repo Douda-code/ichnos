@@ -18,10 +18,11 @@ Outcome = Literal[
 
 @dataclass(frozen=True)
 class Anchor:
-    kind: Literal["detection", "window"]
+    kind: Literal["detection", "window", "process", "file"]
     event: Event | None
     start: datetime
     end: datetime
+    target: str | None = None
 
 
 @dataclass(frozen=True)
@@ -59,3 +60,5 @@ class InvestigationResult:
     checks: tuple[CheckRecord, ...]
     outcome: Outcome
     coverage_caveats: tuple[str, ...]
+    integrity_ok: bool = True
+    integrity_note: str | None = None

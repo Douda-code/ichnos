@@ -59,9 +59,10 @@ def test_specs_are_valid_and_include_all_planned_tools() -> None:
         assert all(param.type in {"str", "int", "float", "datetime"} for param in spec.params)
     assert all(TOOLS[name].implemented for name in (
         "live_processes", "live_connections", "startup_items",
+        "scan_download_tags", "hash_file", "signature_check", "yara_scan",
     ))
     assert all(not TOOLS[name].implemented for name in (
-        "scan_download_tags", "hash_file", "signature_check", "yara_scan", "quarantine_file", "end_process",
+        "quarantine_file", "end_process",
     ))
 
 
@@ -133,6 +134,9 @@ def test_all_implemented_level_zero_wrappers_return_json_safe_data(tmp_path) -> 
             "process_end": {"process_guid": "guid-1"},
             "coverage": _params(),
             "investigate_window": _params(),
+            "events_for_file": {"path": "tool.exe"},
+            "events_for_program": {"program": "tool.exe", **_params()},
+            "events_for_destination": {"port": 443, **_params()},
         }
         results = {
             name: call_tool(store, settings, name, params)
@@ -148,13 +152,13 @@ def test_all_implemented_level_zero_wrappers_return_json_safe_data(tmp_path) -> 
 
 def test_planned_tool_and_permission_denial_are_audited(tmp_path) -> None:
     with SQLiteStore() as store:
-        planned = call_tool(store, _settings(tmp_path, 3), "hash_file", {"path": "file.exe"})
+        planned = call_tool(store, _settings(tmp_path, 3), "quarantine_file", {"path": "file.exe"})
         denied = call_tool(store, _settings(tmp_path, 0), "live_processes", {})
         assert not planned.ok and planned.error == "tool is planned but not implemented"
         assert not denied.ok and denied.error == "needs permission level 1"
         entries = _audit(store)
         assert len(entries) == 2
-        assert {item["tool"] for item in entries} == {"hash_file", "live_processes"}
+        assert {item["tool"] for item in entries} == {"quarantine_file", "live_processes"}
         assert all(item["ok"] is False for item in entries)
 
 
