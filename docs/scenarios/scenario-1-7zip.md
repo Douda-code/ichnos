@@ -16,9 +16,9 @@
   - Required rule: `process_activity`
   - Required evidence: Sysmon ID 1 (`process_create`) for installer and termination (`process_terminate`) if logged
 - **Q3 (Step C — Network):** What network activity occurred near the download?
-  - Expected status: `partly` (config only matched selected programs; destination hostnames may be reverse lookups or absent)
+  - Expected status: `partly` (this scenario's connection is only tied to the time window, not the installer process; config only matched selected programs and destination hostnames may be reverse lookups or absent)
   - Required rule: `network_activity`
-  - Required caveat: program-name attribution / Sysmon config coverage limits
+  - Required caveat: program-name-and-time joins are weaker than process-instance or full-path/hash matches; Sysmon config coverage limits still apply
 - **Q4 (Step D — What changed?):** What registry keys, files, services, or tasks were created/modified?
   - Expected status: `answered`
   - Required rules: `persistence_writes`, `system_changes`

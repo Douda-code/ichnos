@@ -7,7 +7,7 @@ from ichnos.cli import main
 from ichnos.config import Settings, load_settings
 from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
-from ichnos.tools.registry import HANDLERS, MAX_ITEMS, TOOLS
+from ichnos.tools.registry import CONTEXT_HANDLERS, HANDLERS, MAX_ITEMS, TOOLS
 from ichnos.tools.runner import call_tool
 
 START = datetime(2026, 11, 9, 12, 0, tzinfo=timezone.utc)
@@ -78,6 +78,27 @@ def test_level_zero_window_tool_returns_bounded_fields_without_raw(tmp_path) -> 
         assert "<event" not in payload.casefold()
         assert result.truncated is False
         assert _audit(store)[0]["ok"] is True
+
+
+def test_targeted_analysis_tool_records_collection_run(tmp_path, monkeypatch) -> None:
+    monkeypatch.setitem(
+        CONTEXT_HANDLERS,
+        "hash_file",
+        lambda store, settings, params: ({"input_hash": "a" * 64}, False),
+    )
+    with SQLiteStore() as store:
+        result = call_tool(
+            store,
+            _settings(tmp_path, granted_level=2),
+            "hash_file",
+            {"path": r"C:\sample.exe"},
+        )
+        runs = store.collection_runs("targeted_analysis")
+
+    assert result.ok
+    assert len(runs) == 1
+    assert runs[0]["status"] == "success"
+    assert runs[0]["recording_start"] <= runs[0]["recording_end"]
 
 
 def test_all_implemented_level_zero_wrappers_return_json_safe_data(tmp_path) -> None:

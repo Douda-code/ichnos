@@ -10,11 +10,20 @@ from ichnos.schema.event import Event
 CoverageStatus = Literal["covered", "partial", "unknown"]
 
 _CATEGORY_NOTES = (
+    "Collection intervals show what a successful collector read; event timestamps alone do not establish collection coverage.",
     "Sysmon records network, file, registry, stream and termination events only when a configuration rule matches; no event means no rule matched.",
-    "Process starts and DNS lookups are recorded except for excluded programs; browsers may resolve names themselves, so their lookups are not visible.",
     "Event logs are circular; older evidence may no longer exist.",
 )
-_SOURCES = ("sysmon", "defender", "windows_eventlog", "zone_identifier")
+_SOURCES = (
+    "sysmon",
+    "defender",
+    "windows_eventlog",
+    "zone_identifier",
+    "windows_wfp",
+    "windows_services",
+    "scheduled_tasks",
+    "targeted_analysis",
+)
 _WINDOWS_CLEAR_CHANNELS = {"security", "system", "application"}
 
 
@@ -28,6 +37,10 @@ class SourceCoverage:
     reasons: tuple[str, ...]
     config_hash: str | None
     events_of_interest: tuple[Event, ...]
+    successful_runs: int
+    failed_runs: int
+    last_successful_run: datetime | None
+    recording_intervals: tuple[tuple[datetime, datetime], ...]
 
 
 @dataclass(frozen=True)
@@ -44,32 +57,23 @@ def coverage_for_window(
     end: datetime,
     margin_seconds: float = 300.0,
 ) -> CoverageReport:
-    """Describe recorder coverage for a UTC time window.
+    """Describe source coverage using successful collection runs and their intervals.
 
-    A source is ``unknown`` if it has no stored events or the whole requested window
-    is outside its stored time range widened by ``margin_seconds``. It is ``partial``
-    when the window reaches beyond the oldest/newest stored event, when recorder-state
-    events (restart, drops/errors, or a relevant log clear) fall in or near the window,
-    or when the newest stored Zone.Identifier observation predates the window end.
-    Otherwise it is ``covered``. These statuses describe recorder coverage only;
-    they say nothing about what event content means.
+    Stored events can bracket a window without proving that the source was collected.
+    A source is covered only when successful collection intervals span the whole
+    requested window and no failed run or recorder-gap evidence interrupts it.
     """
+    query.require_integrity()
     margin = max(0.0, margin_seconds)
     expanded_start = start - timedelta(seconds=margin)
     expanded_end = end + timedelta(seconds=margin)
     window_events = query.events_in_window(start, end)
     nearby_events = query.events_in_window(expanded_start, expanded_end)
-    all_window_events_by_source = {
-        source: tuple(event for event in window_events if event.source == source)
-        for source in _SOURCES
-    }
 
     reports: list[SourceCoverage] = []
     for source in _SOURCES:
-        # These bounds describe ingested evidence; the actual log may retain older
-        # records that have not yet been collected into this store.
         oldest, newest = query.event_time_bounds(source)
-        source_events = all_window_events_by_source[source]
+        source_events = tuple(event for event in window_events if event.source == source)
         interests: list[Event] = []
         reasons: list[str] = []
         source_nearby = [event for event in nearby_events if event.source == source]
@@ -80,10 +84,7 @@ def coverage_for_window(
                 if event.category == "sensor_state"
                 and (event.details.get("state") or "").strip().casefold() == "started"
             )
-            interests.extend(
-                event for event in source_nearby
-                if event.category == "sensor_health"
-            )
+            interests.extend(event for event in source_nearby if event.category == "sensor_health")
             interests.extend(
                 event for event in nearby_events
                 if event.category == "log_cleared"
@@ -118,41 +119,84 @@ def coverage_for_window(
                 cleared_channel = event.details.get("cleared_channel") or "an event log"
                 reasons.append(f"The {cleared_channel} event log was cleared at {event_time}.")
 
-        if oldest is None or newest is None:
-            status: CoverageStatus = "unknown"
-            reasons.insert(0, f"No stored events are available for {source}.")
-        elif end <= oldest - timedelta(seconds=margin) or start >= newest + timedelta(seconds=margin):
+        runs = query.collection_runs(source, limit=500)
+        successful = [run for run in runs if run.get("status") == "success"]
+        failed = [run for run in runs if run.get("status") == "failed"]
+        intervals = tuple(
+            sorted(
+                (
+                    (run["recording_start"], run["recording_end"])
+                    for run in successful
+                    if isinstance(run.get("recording_start"), datetime)
+                    and isinstance(run.get("recording_end"), datetime)
+                    and run["recording_start"] <= run["recording_end"]
+                ),
+                key=lambda interval: interval[0],
+            )
+        )
+        last_successful_run = max(
+            (run["completed_at"] for run in successful if isinstance(run.get("completed_at"), datetime)),
+            default=None,
+        )
+
+        interval_covers_window = _intervals_cover(intervals, start, end)
+        interval_overlaps_window = any(left < end and right >= start for left, right in intervals)
+        successful_run_in_window = any(
+            _run_time_overlaps(run, start, end) for run in successful
+        )
+        failed_run_near_window = any(
+            _run_time_overlaps(run, expanded_start, expanded_end) for run in failed
+        )
+
+        if interval_covers_window:
+            status: CoverageStatus = "covered"
+        elif interval_overlaps_window or successful_run_in_window:
+            status = "partial"
+        else:
             status = "unknown"
+
+        if not successful:
+            reasons.insert(0, f"No successful collection run is recorded for {source}.")
+        elif interval_covers_window:
+            reasons.insert(0, f"A successful {source} collection interval spans the requested window.")
+        elif interval_overlaps_window:
+            first_start = min(interval[0] for interval in intervals)
+            last_end = max(interval[1] for interval in intervals)
             reasons.insert(
                 0,
-                f"The requested window is outside the stored {source} event range ({_format_time(oldest)} to {_format_time(newest)}), with the configured margin.",
+                f"Successful {source} recording intervals range from {_format_time(first_start)} "
+                f"to {_format_time(last_end)} and cover only part of the requested window.",
             )
+        elif successful_run_in_window:
+            reasons.insert(0, f"{source} ran successfully during the window, but its recording interval does not span it.")
         else:
-            if start < oldest:
+            reasons.insert(0, f"Successful {source} runs do not provide a recording interval for the requested window.")
+
+        if failed:
+            reasons.append(f"{len(failed)} failed {source} collection run(s) are recorded.")
+        if failed_run_near_window and status == "covered":
+            status = "partial"
+            reasons.append(f"A failed {source} collection run occurred in or near the requested window.")
+        elif failed_run_near_window and status == "unknown":
+            reasons.append(f"A failed {source} collection run occurred in or near the requested window.")
+
+        if not runs and oldest is not None and newest is not None:
+            reasons.append(
+                f"Stored {source} events range from {_format_time(oldest)} to {_format_time(newest)}, "
+                "but event timestamps alone do not prove a successful collection."
+            )
+
+        if source == "sysmon" and status == "covered" and interests:
+            status = "partial"
+        if source == "zone_identifier" and status == "covered":
+            newest_scan = query.latest_detail_timestamp(source, "observed_at_utc")
+            if newest_scan is not None and newest_scan < end:
+                status = "partial"
                 reasons.append(
-                    f"The window starts before the oldest stored {source} event at {_format_time(oldest)}."
+                    f"The newest Zone.Identifier scan was at {_format_time(newest_scan)}, before the window ended."
                 )
-            elif start <= oldest < end:
-                reasons.append(
-                    f"The window includes the oldest stored {source} event at {_format_time(oldest)}."
-                )
-            if end > newest:
-                reasons.append(
-                    f"The window ends after the newest stored {source} event at {_format_time(newest)}."
-                )
-            elif start <= newest < end:
-                reasons.append(
-                    f"The window includes the newest stored {source} event at {_format_time(newest)}."
-                )
-            if source == "zone_identifier":
-                newest_scan = query.latest_detail_timestamp(source, "observed_at_utc")
-                if newest_scan is not None and newest_scan < end:
-                    reasons.append(
-                        f"The newest Zone.Identifier scan was at {_format_time(newest_scan)}, before the window ended."
-                    )
 
         config_hash = query.latest_config_hash(source)
-        runs = query.collection_runs(source, limit=10)
         distinct_hashes = list(
             dict.fromkeys(
                 str(run["config_hash"])
@@ -165,11 +209,8 @@ def coverage_for_window(
                 f"{source} configuration hash changed across collection runs "
                 f"({distinct_hashes[0][:12]} -> {distinct_hashes[-1][:12]})."
             )
-
-        if oldest is not None and newest is not None and not (
-            end <= oldest - timedelta(seconds=margin) or start >= newest + timedelta(seconds=margin)
-        ):
-            status = "partial" if reasons else "covered"
+            if status == "covered":
+                status = "partial"
 
         reports.append(
             SourceCoverage(
@@ -183,6 +224,10 @@ def coverage_for_window(
                 events_of_interest=tuple(
                     sorted(interests, key=lambda event: (event.timestamp, event.event_id))
                 ),
+                successful_runs=len(successful),
+                failed_runs=len(failed),
+                last_successful_run=last_successful_run,
+                recording_intervals=intervals,
             )
         )
 
@@ -191,6 +236,33 @@ def coverage_for_window(
         end=end,
         sources=tuple(reports),
         category_notes=_CATEGORY_NOTES,
+    )
+
+
+def _intervals_cover(
+    intervals: tuple[tuple[datetime, datetime], ...],
+    start: datetime,
+    end: datetime,
+) -> bool:
+    cursor = start
+    for interval_start, interval_end in intervals:
+        if interval_start > cursor:
+            return False
+        if interval_end >= cursor:
+            cursor = interval_end
+        if cursor >= end:
+            return True
+    return False
+
+
+def _run_time_overlaps(run: dict[str, object], start: datetime, end: datetime) -> bool:
+    run_start = run.get("started_at")
+    run_end = run.get("completed_at")
+    return (
+        isinstance(run_start, datetime)
+        and isinstance(run_end, datetime)
+        and run_start < end
+        and run_end >= start
     )
 
 

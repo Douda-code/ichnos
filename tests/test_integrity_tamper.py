@@ -257,3 +257,85 @@ def test_sysmon_config_identity_collection_runs_and_config_drift_coverage(tmp_pa
     out = capsys.readouterr().out
     assert f"config_hash={'2' * 64}" in out
     assert "Integrity: verified" in out
+
+
+def test_collection_run_tamper_and_tampered_report_fail_closed(tmp_path, capsys) -> None:
+    db = tmp_path / "collection-tamper.db"
+    settings = Settings(data_dir=tmp_path, db_path=db, downloads_root=None, enabled_sources=("sysmon",))
+    with SQLiteStore(str(db)) as store:
+        store.record_collection_run(
+            source="sysmon",
+            collected_at=BASE,
+            started_at=BASE,
+            completed_at=BASE + timedelta(seconds=1),
+            oldest_available=BASE - timedelta(minutes=1),
+            newest_available=BASE,
+            recording_start=BASE - timedelta(minutes=1),
+            recording_end=BASE,
+            config_hash="1" * 64,
+            inserted=1,
+            duplicates=0,
+            status="success",
+        )
+        assert store.verify_integrity().ok is True
+
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute("UPDATE collection_runs SET config_hash = 'f' * 64 WHERE id = 1")
+        conn.commit()
+
+    with SQLiteStore(str(db)) as store:
+        check = store.verify_collection_run_chain()
+        assert check.ok is False
+        assert "collection-run payload hash mismatch" in (check.reason or "")
+        assert store.verify_integrity().ok is False
+
+    assert main(["report", "--db", str(db)]) == 1
+    report_out = capsys.readouterr()
+    assert "evidence integrity failure" in report_out.err
+    assert "Detection report:" not in report_out.out
+
+
+def test_trusted_external_checkpoint_detects_tamper_and_tail_truncation(tmp_path) -> None:
+    db = tmp_path / "checkpoint.db"
+    key_file = tmp_path / "checkpoint.key"
+    checkpoint = tmp_path / "checkpoint.json"
+    key_file.write_bytes(b"external-trusted-key")
+
+    with SQLiteStore(str(db)) as store:
+        store.add_many([_ev("e1", 0), _ev("e2", 1)])
+        store.record_collection_run(
+            source="sysmon",
+            collected_at=BASE,
+            started_at=BASE,
+            completed_at=BASE + timedelta(seconds=1),
+            oldest_available=BASE,
+            newest_available=BASE,
+            recording_start=BASE,
+            recording_end=BASE,
+            config_hash=None,
+            inserted=2,
+            duplicates=0,
+            status="success",
+        )
+        document = store.create_trusted_export(checkpoint, key_file.read_bytes())
+        assert document["format"] == "ichnos-trusted-export/v1"
+
+        verified, reason = store.verify_trusted_export(checkpoint, key_file.read_bytes())
+        assert verified is True
+        assert "verified" in reason
+
+    checkpoint_text = checkpoint.read_text(encoding="utf-8")
+    checkpoint.write_text(checkpoint_text.replace('"event_count": 2', '"event_count": 999'), encoding="utf-8")
+    with SQLiteStore(str(db)) as store:
+        verified, reason = store.verify_trusted_export(checkpoint, key_file.read_bytes())
+        assert verified is False
+        assert "HMAC mismatch" in reason
+
+    checkpoint.write_text(checkpoint_text, encoding="utf-8")
+    with sqlite3.connect(str(db)) as conn:
+        conn.execute("DELETE FROM events WHERE event_id = 'e2'")
+        conn.commit()
+    with SQLiteStore(str(db)) as store:
+        verified, reason = store.verify_trusted_export(checkpoint, key_file.read_bytes())
+        assert verified is False
+        assert "live database integrity failure" in reason or "event" in reason

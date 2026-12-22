@@ -58,6 +58,7 @@ class Query:
 
     def collection_runs(self, source: str | None = None, limit: int = 20) -> list[dict[str, object]]:
         """Return recent collection-run metadata records."""
+        self._store.require_integrity()
         return self._store.collection_runs(source, limit)
 
     def latest_config_hash(self, source: str = "sysmon") -> str | None:
@@ -67,6 +68,9 @@ class Query:
     def verify_integrity(self) -> IntegrityReport:
         """Verify event and audit hash chains without modifying the database."""
         return self._store.verify_integrity()
+
+    def require_integrity(self) -> None:
+        self._store.require_integrity()
 
     def events_for_file(
         self,
@@ -306,7 +310,31 @@ class Query:
         matches = [ev for ev in candidates if ev.pid == detection.pid]
         if not matches:
             return None
-        return min(matches, key=lambda ev: abs((ev.timestamp - start_ts).total_seconds()))
+        distances = {
+            ev.event_id: abs((ev.timestamp - start_ts).total_seconds())
+            for ev in matches
+        }
+        closest_distance = min(distances.values())
+        closest = [ev for ev in matches if distances[ev.event_id] == closest_distance]
+        identities: set[tuple[str, ...]] = set()
+        for event in closest:
+            if event.process_guid:
+                identities.add(("guid", event.process_guid.casefold()))
+                continue
+            image = normalize_image(event.image)
+            if image or event.file_hash:
+                identities.add(
+                    (
+                        "image",
+                        (image or "").casefold(),
+                        (event.file_hash or "").casefold(),
+                    )
+                )
+            else:
+                identities.add(("event", event.event_id))
+        if len(identities) > 1:
+            return None
+        return min(closest, key=lambda ev: ev.event_id)
 
     def detection_chain(
         self,

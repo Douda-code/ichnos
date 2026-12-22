@@ -53,6 +53,7 @@ def event(
     process_guid: str | None = None,
     parent_guid: str | None = None,
     parent_image: str | None = None,
+    file_hash: str | None = None,
     user: str | None = None,
     details: dict[str, str] | None = None,
     raw: str = "",
@@ -69,6 +70,7 @@ def event(
         process_guid=process_guid,
         parent_guid=parent_guid,
         parent_image=parent_image,
+        file_hash=file_hash,
         user=user,
         details=details or {},
         raw=raw,
@@ -77,7 +79,10 @@ def event(
 
 def baseline_events() -> list[Event]:
     values = []
-    for source in ("sysmon", "defender", "windows_eventlog", "zone_identifier"):
+    for source in (
+        "sysmon", "defender", "windows_eventlog", "zone_identifier",
+        "windows_wfp", "windows_services", "scheduled_tasks", "targeted_analysis",
+    ):
         values.append(event(f"{source}-old", source, "baseline", -86400))
         values.append(event(f"{source}-new", source, "baseline", 86400))
     return values
@@ -86,6 +91,21 @@ def baseline_events() -> list[Event]:
 def fixture_query(events: list[Event] | None = None):
     store = SQLiteStore(":memory:")
     store.add_many(baseline_events() + (events or []))
+    for source in (
+        "sysmon", "defender", "windows_eventlog", "zone_identifier",
+        "windows_wfp", "windows_services", "scheduled_tasks", "targeted_analysis",
+    ):
+        store.record_collection_run(
+            source=source,
+            collected_at=BASE,
+            started_at=BASE,
+            completed_at=BASE,
+            oldest_available=BASE - timedelta(days=1),
+            newest_available=BASE + timedelta(days=1),
+            config_hash=None,
+            inserted=0,
+            duplicates=0,
+        )
     return store, Query(store)
 
 
@@ -223,6 +243,45 @@ def test_log_clear_rule_matches_actor_process_image() -> None:
     assert finding.evidence == ("clear", "actor")
 
 
+def test_service_and_task_findings_require_their_collectors_not_sysmon() -> None:
+    service = event(
+        "service-change",
+        "windows_services",
+        "service_entry",
+        0,
+        details={"service_name": "ExampleService"},
+    )
+    task = event(
+        "task-change",
+        "scheduled_tasks",
+        "scheduled_task",
+        1,
+        details={"task_name": r"\ExampleTask"},
+    )
+    store = SQLiteStore(":memory:")
+    store.add_many([service, task])
+    for source in ("windows_services", "scheduled_tasks"):
+        store.record_collection_run(
+            source=source,
+            collected_at=BASE,
+            started_at=BASE,
+            completed_at=BASE,
+            oldest_available=BASE - timedelta(hours=1),
+            newest_available=BASE + timedelta(hours=1),
+            config_hash=None,
+            inserted=0,
+            duplicates=0,
+        )
+    try:
+        coverage = coverage_for_window(Query(store), BASE - timedelta(minutes=1), BASE + timedelta(minutes=1))
+        result = RULES[8](Query(store), window_anchor(), coverage)
+    finally:
+        store.close()
+    finding = result.findings[0]
+    assert finding.required_sources == ("windows_services", "scheduled_tasks")
+    assert finding.coverage_status == "covered"
+
+
 def test_recorder_gap_rule_finds_restart_and_drop_report() -> None:
     restart = event("restart", "sysmon", "sensor_state", 0, details={"state": "Started"})
     drop = event("drop", "sysmon", "sensor_health", 1, details={"sysmon_error_id": "QUEUE"})
@@ -354,6 +413,29 @@ def test_renderer_preserves_evidence_text_and_never_prints_raw_xml() -> None:
     assert "attack-guide.pdf" in rendered
     assert "recorded text" not in rendered
     assert "<event" not in rendered
+
+
+def test_network_activity_without_process_source_is_reported_unattributed() -> None:
+    connection = event(
+        "unattributed-connection",
+        "sysmon",
+        "network_connect",
+        0,
+        image=r"C:\Apps\browser.exe",
+        details={"DestinationIp": "203.0.113.20", "DestinationPort": "443"},
+    )
+    store, query = fixture_query([connection])
+    try:
+        coverage = coverage_for_window(query, window_anchor().start, window_anchor().end)
+        result = RULES[7](query, window_anchor(), coverage)
+    finally:
+        store.close()
+
+    finding = result.findings[0]
+    assert finding.evidence == ("unattributed-connection",)
+    assert "time window only" in finding.claim
+    assert "not confirmed to a process instance" in finding.claim
+    assert "203.0.113.20:443" in finding.claim
 
 
 def test_cli_investigate_runs_on_database_with_and_without_detections(tmp_path, capsys) -> None:

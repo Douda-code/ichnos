@@ -13,6 +13,7 @@ from ichnos.findings.engine import run_investigation
 from ichnos.findings.models import Anchor
 from ichnos.findings.render import render_investigation
 from ichnos.ingest import IngestReport, ingest_all
+from ichnos.integrity import read_key_file
 from ichnos.playbooks.detection import (
     _clean,
     _entry_from_event,
@@ -94,6 +95,16 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="explicitly opt in to level 1 live inspection for this command",
     )
+
+    checkpoint = commands.add_parser("checkpoint", help="create a trusted external evidence checkpoint")
+    _add_common_options(checkpoint)
+    checkpoint.add_argument("--out", required=True, help="checkpoint JSON output path")
+    checkpoint.add_argument("--key", required=True, help="external HMAC key file")
+
+    verify_checkpoint = commands.add_parser("verify-checkpoint", help="verify a checkpoint against the live database")
+    _add_common_options(verify_checkpoint)
+    verify_checkpoint.add_argument("--checkpoint", required=True, help="checkpoint JSON path")
+    verify_checkpoint.add_argument("--key", required=True, help="external HMAC key file")
     return parser
 
 
@@ -146,6 +157,10 @@ def _run_report(settings: Settings, days: int) -> int:
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=days)
     with SQLiteStore(str(db_path)) as store:
+        integrity = store.verify_integrity()
+        if not integrity.ok:
+            print(f"error: evidence integrity failure: {integrity.summary}", file=sys.stderr)
+            return 1
         reports = run_detection_playbooks(Query(store), start, end)
     if not reports:
         print("No Defender detections recorded in the selected window.")
@@ -176,6 +191,10 @@ def _run_investigate(settings: Settings, days: int, include_timeline: bool = Fal
     end = datetime.now(timezone.utc)
     start = end - timedelta(days=days)
     with SQLiteStore(str(db_path)) as store:
+        integrity = store.verify_integrity()
+        if not integrity.ok:
+            print(f"error: evidence integrity failure: {integrity.summary}", file=sys.stderr)
+            return 1
         query = Query(store)
         detections = query.events_in_window(start, end, category="defender_detection")
         grouped: dict[str, list[Event]] = {}
@@ -227,14 +246,18 @@ def _run_status(settings: Settings, coverage_days: int = 7) -> int:
     coverage_start = coverage_end - timedelta(days=coverage_days)
     with SQLiteStore(str(db_path)) as store:
         query = Query(store)
-        coverage = coverage_for_window(
-            query,
-            coverage_start,
-            coverage_end,
-        )
+        integrity = query.verify_integrity()
+        if integrity.ok:
+            coverage = coverage_for_window(
+                query,
+                coverage_start,
+                coverage_end,
+            )
+            coverage_sources = coverage.sources
+        else:
+            coverage_sources = ()
         categories = query.category_counts()
         oldest_dt, newest_dt = query.event_time_bounds()
-        integrity = query.verify_integrity()
 
     print(f"Database: {_clean(str(db_path))}")
     integrity_label = "verified" if integrity.ok else "EVIDENCE INTEGRITY UNKNOWN"
@@ -250,12 +273,15 @@ def _run_status(settings: Settings, coverage_days: int = 7) -> int:
     sources = ", ".join(_clean(source) for source in settings.enabled_sources)
     print(f"Enabled sources: {sources or '(none)'}")
     print(f"Coverage window: {_clean(_format_cli_time(coverage_start))} to {_clean(_format_cli_time(coverage_end))}")
-    for source in coverage.sources:
+    for source in coverage_sources:
         oldest = _format_cli_time(source.oldest_stored) if source.oldest_stored else "(none)"
         newest = _format_cli_time(source.newest_stored) if source.newest_stored else "(none)"
         line = (
-            f"Coverage {source.source}: {source.status}; oldest={oldest}; newest={newest}"
+            f"Coverage {source.source}: {source.status}; successful_runs={source.successful_runs}; "
+            f"failed_runs={source.failed_runs}; oldest={oldest}; newest={newest}"
         )
+        if source.last_successful_run:
+            line += f"; last_successful_run={_format_cli_time(source.last_successful_run)}"
         if source.config_hash:
             line += f"; config_hash={source.config_hash}"
         print(_clean(line))
@@ -279,6 +305,10 @@ def _run_tools(settings: Settings) -> int:
 def _run_audit(settings: Settings, limit: int) -> int:
     db_path = _prepare_database(settings)
     with SQLiteStore(str(db_path)) as store:
+        integrity = store.verify_integrity()
+        if not integrity.ok:
+            print(f"error: evidence integrity failure: {integrity.summary}", file=sys.stderr)
+            return 1
         entries = store.audit_list(limit)
     if not entries:
         print("No tool calls have been recorded.")
@@ -428,6 +458,27 @@ def _format_cli_time(value: datetime) -> str:
     return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def _run_checkpoint(settings: Settings, out: str, key_path: str) -> int:
+    db_path = _prepare_database(settings)
+    key = read_key_file(key_path)
+    with SQLiteStore(str(db_path)) as store:
+        store.create_trusted_export(out, key)
+    print(f"Trusted checkpoint: {_clean(str(out))}")
+    return 0
+
+
+def _run_verify_checkpoint(settings: Settings, checkpoint_path: str, key_path: str) -> int:
+    db_path = _prepare_database(settings)
+    key = read_key_file(key_path)
+    with SQLiteStore(str(db_path)) as store:
+        verified, reason = store.verify_trusted_export(checkpoint_path, key)
+    if not verified:
+        print(f"error: {_clean(reason)}", file=sys.stderr)
+        return 1
+    print(reason)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = _parser().parse_args(argv)
@@ -446,6 +497,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_audit(settings, args.limit)
         if args.command == "snapshot":
             return _run_snapshot(settings, args.limit, args.allow_live)
+        if args.command == "checkpoint":
+            return _run_checkpoint(settings, args.out, args.key)
+        if args.command == "verify-checkpoint":
+            return _run_verify_checkpoint(settings, args.checkpoint, args.key)
         raise ValueError(f"unsupported command: {args.command}")
     except Exception as exc:
         message = str(exc).strip() or type(exc).__name__

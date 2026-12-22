@@ -28,6 +28,7 @@ def _event(
     pid: int | None = None,
     image: str | None = None,
     command_line: str | None = None,
+    file_hash: str | None = None,
     raw: str = "<Event>raw</Event>",
 ) -> Event:
     return Event(
@@ -44,6 +45,7 @@ def _event(
         pid=pid,
         image=image,
         command_line=command_line,
+        file_hash=file_hash,
         raw=raw,
     )
 
@@ -440,7 +442,7 @@ def test_download_evidence_none_found_adds_caveat() -> None:
         report = run_detection_playbook(Query(store), detection)
 
     assert (
-        "No network event from this program was recorded in the window (Sysmon only logs connections its configuration matches)."
+        "No network event could be associated with the detected activity in the window (Sysmon only logs connections its configuration matches; records without a reliable identity or unique path are left unassociated)."
         in report.caveats
     )
 
@@ -510,6 +512,161 @@ def test_download_network_activity_groups_program_matches_and_ignores_outside_ev
     assert not excluded.intersection(entry.event_id for entry in network_entries)
 
 
+def test_download_network_activity_keeps_same_basename_paths_separate() -> None:
+    parent = _event(
+        "sys-parent-browser",
+        category="process_create",
+        source="sysmon",
+        source_event_id=1,
+        timestamp=_ts(-1),
+        process_guid="{parent-browser}",
+        pid=122,
+        image=r"C:\Apps\B\browser.exe",
+    )
+    process = _event(
+        "sys-child-browser",
+        category="process_create",
+        source="sysmon",
+        source_event_id=1,
+        timestamp=_ts(0),
+        process_guid="{child-browser}",
+        parent_guid="{parent-browser}",
+        parent_image=r"C:\Apps\B\browser.exe",
+        pid=123,
+        image=r"C:\Apps\A\browser.exe",
+    )
+    detection = _event(
+        "def-collision",
+        category="defender_detection",
+        source="defender",
+        source_event_id=1116,
+        timestamp=_ts(1),
+        pid=123,
+        details={
+            "detection_id": "det-collision",
+            "process_start_utc": "2026-10-25T21:52:00.000Z",
+        },
+    )
+    network_a = _event(
+        "net-path-a",
+        category="network_connect",
+        source="sysmon",
+        source_event_id=3,
+        timestamp=_ts(2),
+        image=r"C:\Apps\A\browser.exe",
+        details={"DestinationIp": "203.0.113.10", "DestinationPort": "443"},
+    )
+    network_b = _event(
+        "net-path-b",
+        category="network_connect",
+        source="sysmon",
+        source_event_id=3,
+        timestamp=_ts(3),
+        image=r"C:\Apps\B\browser.exe",
+        details={"DestinationIp": "203.0.113.10", "DestinationPort": "443"},
+    )
+    with SQLiteStore() as store:
+        store.add_many([parent, process, detection, network_a, network_b])
+        report = run_detection_playbook(Query(store), detection)
+
+    network_entries = [entry for entry in report.entries if entry.kind == "network_activity"]
+    assert {entry.event_id for entry in network_entries} == {"net-path-a", "net-path-b"}
+    assert all("matched by full image path" in entry.summary for entry in network_entries)
+
+
+def test_download_network_activity_does_not_join_ambiguous_basenames() -> None:
+    parent = _event(
+        "sys-parent-ambiguous",
+        category="process_create",
+        source="sysmon",
+        source_event_id=1,
+        timestamp=_ts(-1),
+        process_guid="{parent-ambiguous}",
+        pid=122,
+        image=r"C:\Apps\B\browser.exe",
+    )
+    process = _event(
+        "sys-child-ambiguous",
+        category="process_create",
+        source="sysmon",
+        source_event_id=1,
+        timestamp=_ts(0),
+        process_guid="{child-ambiguous}",
+        parent_guid="{parent-ambiguous}",
+        parent_image=r"C:\Apps\B\browser.exe",
+        pid=123,
+        image=r"C:\Apps\A\browser.exe",
+    )
+    detection = _event(
+        "def-ambiguous",
+        category="defender_detection",
+        source="defender",
+        source_event_id=1116,
+        timestamp=_ts(1),
+        pid=123,
+        details={
+            "detection_id": "det-ambiguous",
+            "process_start_utc": "2026-10-25T21:52:00.000Z",
+        },
+    )
+    ambiguous = _event(
+        "net-ambiguous",
+        category="network_connect",
+        source="sysmon",
+        source_event_id=3,
+        timestamp=_ts(2),
+        image="browser.exe",
+        details={"DestinationIp": "203.0.113.11", "DestinationPort": "443"},
+    )
+    with SQLiteStore() as store:
+        store.add_many([parent, process, detection, ambiguous])
+        report = run_detection_playbook(Query(store), detection)
+
+    assert not any(entry.kind == "network_activity" for entry in report.entries)
+    assert any("left unassociated" in caveat for caveat in report.caveats)
+
+
+def test_download_network_activity_rejects_known_unrelated_process_instance() -> None:
+    process = _event(
+        "sys-known-browser",
+        category="process_create",
+        source="sysmon",
+        source_event_id=1,
+        timestamp=_ts(0),
+        process_guid="{known-browser}",
+        pid=123,
+        image=r"C:\Apps\A\browser.exe",
+    )
+    detection = _event(
+        "def-negative",
+        category="defender_detection",
+        source="defender",
+        source_event_id=1116,
+        timestamp=_ts(1),
+        pid=123,
+        details={
+            "detection_id": "det-negative",
+            "process_start_utc": "2026-10-25T21:52:00.000Z",
+        },
+    )
+    unrelated = _event(
+        "net-unrelated-process",
+        category="network_connect",
+        source="sysmon",
+        source_event_id=3,
+        timestamp=_ts(2),
+        process_guid="{different-instance}",
+        image=r"C:\Apps\A\browser.exe",
+        details={"DestinationIp": "203.0.113.12", "DestinationPort": "443"},
+    )
+    with SQLiteStore() as store:
+        store.add_many([process, detection, unrelated])
+        report = run_detection_playbook(Query(store), detection)
+
+    assert not any(entry.kind == "network_activity" for entry in report.entries)
+    assert any("left unassociated" in caveat for caveat in report.caveats)
+
+
 def test_download_network_activity_is_capped_at_15_groups() -> None:
     process = _event(
         "sys-cap-process", category="process_create", source="sysmon", source_event_id=1,
@@ -539,6 +696,49 @@ def test_download_network_activity_is_capped_at_15_groups() -> None:
     assert len(network_entries) == 15
     assert "net-cap-1" in {entry.event_id for entry in network_entries}
     assert "net-cap-15" not in {entry.event_id for entry in network_entries}
+
+
+def test_download_network_activity_uses_matching_file_hash_when_path_is_missing() -> None:
+    sample_hash = "a" * 64
+    process = _event(
+        "sys-hashed-process",
+        category="process_create",
+        source="sysmon",
+        source_event_id=1,
+        timestamp=_ts(0),
+        process_guid="{hashed-process}",
+        pid=123,
+        image=r"C:\Apps\sample.exe",
+        file_hash=sample_hash,
+    )
+    detection = _event(
+        "def-hashed-process",
+        category="defender_detection",
+        source="defender",
+        source_event_id=1116,
+        timestamp=_ts(1),
+        pid=123,
+        details={
+            "detection_id": "det-hashed-process",
+            "process_start_utc": "2026-10-25T21:52:00.000Z",
+        },
+    )
+    network = _event(
+        "net-hash-only",
+        category="network_connect",
+        source="sysmon",
+        source_event_id=3,
+        timestamp=_ts(2),
+        file_hash=sample_hash,
+        details={"DestinationIp": "203.0.113.13", "DestinationPort": "443"},
+    )
+    with SQLiteStore() as store:
+        store.add_many([process, detection, network])
+        report = run_detection_playbook(Query(store), detection)
+
+    network_entry = next(entry for entry in report.entries if entry.kind == "network_activity")
+    assert network_entry.event_id == "net-hash-only"
+    assert "matched by file hash" in network_entry.summary
 
 
 def test_download_evidence_ignores_unrelated_host() -> None:

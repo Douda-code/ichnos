@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+from pathlib import Path
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Mapping
 
 from ichnos.schema.event import Event
 
@@ -26,7 +29,12 @@ class IntegrityReport:
     ok: bool
     events: ChainVerification
     audit: ChainVerification
+    collection_runs: ChainVerification
     summary: str
+
+
+class IntegrityError(RuntimeError):
+    """Raised before stored evidence is exposed after integrity verification fails."""
 
 
 def compute_chain_hash(prev_hash: str, payload: bytes) -> str:
@@ -88,3 +96,100 @@ def canonical_audit_payload(
         "result_count": int(result_count),
     }
     return json.dumps(record, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def canonical_collection_run_payload(
+    *,
+    collected_at: str,
+    started_at: str,
+    completed_at: str,
+    source: str,
+    oldest_available: str | None,
+    newest_available: str | None,
+    recording_start: str | None,
+    recording_end: str | None,
+    status: str,
+    config_hash: str | None,
+    inserted: int,
+    duplicates: int,
+    errors_json: str,
+) -> bytes:
+    """Serialize one collection_runs entry canonically for hash-chain verification."""
+    record = {
+        "collected_at": collected_at,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "source": source,
+        "oldest_available": oldest_available,
+        "newest_available": newest_available,
+        "recording_start": recording_start,
+        "recording_end": recording_end,
+        "status": status,
+        "config_hash": config_hash,
+        "inserted": int(inserted),
+        "duplicates": int(duplicates),
+        "errors_json": errors_json,
+    }
+    return json.dumps(record, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _canonical_json(value: Mapping[str, object]) -> bytes:
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def make_trusted_export(
+    *,
+    key: str | bytes,
+    event_count: int,
+    event_head: str | None,
+    audit_count: int,
+    audit_head: str | None,
+    collection_count: int,
+    collection_head: str | None,
+    created_at: str,
+) -> dict[str, object]:
+    """Create an externally verifiable HMAC checkpoint of all integrity chain tips."""
+    manifest: dict[str, object] = {
+        "format": "ichnos-trusted-export/v1",
+        "created_at": created_at,
+        "event_count": int(event_count),
+        "event_head": event_head,
+        "audit_count": int(audit_count),
+        "audit_head": audit_head,
+        "collection_count": int(collection_count),
+        "collection_head": collection_head,
+    }
+    secret = key.encode("utf-8") if isinstance(key, str) else key
+    if not secret:
+        raise ValueError("trusted export key must not be empty")
+    manifest["hmac_sha256"] = hmac.new(secret, _canonical_json(manifest), hashlib.sha256).hexdigest()
+    return manifest
+
+
+def verify_trusted_export(document: Mapping[str, object], *, key: str | bytes) -> tuple[bool, str]:
+    """Verify an export's HMAC and basic manifest shape."""
+    if document.get("format") != "ichnos-trusted-export/v1":
+        return False, "unsupported trusted export format"
+    signature = document.get("hmac_sha256")
+    if not isinstance(signature, str):
+        return False, "trusted export is missing its HMAC"
+    secret = key.encode("utf-8") if isinstance(key, str) else key
+    if not secret:
+        return False, "trusted export key must not be empty"
+    manifest = dict(document)
+    supplied = str(manifest.pop("hmac_sha256"))
+    expected = hmac.new(secret, _canonical_json(manifest), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(supplied, expected):
+        return False, "trusted export HMAC mismatch"
+    for field in ("event_count", "audit_count", "collection_count"):
+        value = document.get(field)
+        if not isinstance(value, int) or value < 0:
+            return False, f"trusted export has invalid {field}"
+    return True, "trusted export verified"
+
+
+def read_key_file(path: str | Path) -> bytes:
+    key = Path(path).read_bytes()
+    if not key:
+        raise ValueError("trusted export key file must not be empty")
+    return key

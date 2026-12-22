@@ -96,8 +96,14 @@ def test_ingest_all_keeps_going_after_source_failure(tmp_path: Path, monkeypatch
     settings = Settings(data_dir=tmp_path, downloads_root=None, enabled_sources=("sysmon", "defender"))
     with SQLiteStore() as store:
         results = ingest_all(store, settings)
+        sysmon_run = store.collection_runs("sysmon")[0]
+        defender_run = store.collection_runs("defender")[0]
 
     assert results == {"sysmon": "broken source", "defender": good_report}
+    assert sysmon_run["status"] == "failed"
+    assert defender_run["status"] == "success"
+    assert isinstance(sysmon_run["started_at"], datetime)
+    assert isinstance(sysmon_run["completed_at"], datetime)
 
 
 def test_cli_status_summarizes_database(tmp_path: Path, capsys) -> None:

@@ -16,17 +16,17 @@
 - VERIFIED (code: `src/ichnos/collectors/registry.py`, `src/ichnos/ingest.py`): enabled sources are described in one collector registry; `ingest_all` records per-source errors and continues with remaining sources.
 - VERIFIED (code: `src/ichnos/cli.py`): `ichnos collect`, `ichnos report`, and `ichnos status` provide local human-readable collection, detection reports, and database summaries through `Query`.
 - VERIFIED (code: `src/ichnos/playbooks/detection.py`, `src/ichnos/sanitize.py`): `run_detection_playbook` creates an evidence timeline and caveats; `run_detection_playbooks` groups detection events by `detection_id` and makes events without an ID separate reports; `render_report` sanitizes output through `clean_text`/`_clean`, and `TimelineEntry.source` preserves `event.source`.
-- VERIFIED (code: `src/ichnos/findings/`): deterministic findings rules record evidence IDs, strength, benign alternatives, follow-up, routine-activity notes, and recorder coverage. The baseline downgrades matches without removing findings.
+- VERIFIED (code: `src/ichnos/findings/`, `src/ichnos/coverage.py`): deterministic findings rules record evidence IDs, strength, benign alternatives, follow-up, routine-activity notes, and recorder coverage. Coverage uses successful/failed collection runs and per-source recording intervals rather than inferring coverage from bracketing event timestamps; it includes Sysmon, Defender, Windows event logs, Zone.Identifier, WFP, services, scheduled tasks, and targeted analysis. Service and task findings require their respective collectors. The baseline downgrades matches without removing findings.
 - VERIFIED (code: `src/ichnos/cli.py`): `ichnos investigate --days 7` runs the findings engine on each Defender detection group or on one window anchor when none are present.
 - VERIFIED (code: `src/ichnos/tools/`): the tool registry describes each capability, target, cost, read-only state, privacy note, parameters, and implementation status. Level 0 reads recorded evidence; level 1 inspects live state; level 2 analyzes a named target; level 3 changes system state. Calls are refused above the configured `granted_level` and planned tools remain unavailable.
 - VERIFIED (code: `src/ichnos/tools/audit.py`, `src/ichnos/store/sqlite_store.py`): every tool-call attempt appends an audit record to the same SQLite database; the public store API exposes append and bounded list reads without update/delete methods.
 - VERIFIED (code: `src/ichnos/cli.py`): `ichnos tools` lists capabilities and permission eligibility; `ichnos audit --limit 20` displays recent tool-call records.
 - Findings rules (`src/ichnos/findings/rules.py`): `av_detection`, `download_source`, `threat_setting_changed`, `persistence_writes`, `log_cleared`, `recorder_gaps`, `process_activity`, `network_activity`, and `system_changes`, covering A–D checks with Step E disclosure in investigation limits (`src/ichnos/findings/engine.py`).
-- VERIFIED (code: `src/ichnos/findings/scenarios.py`, `docs/scenarios/`, `tests/test_scenarios.py`): scenario answer keys and `score_investigation` validate deterministic investigations against Scenario 1 (7-Zip install), Scenario 2 (EICAR + Allow), and Scenario 3 (log clear + service + recorder gap).
+- VERIFIED (code: `src/ichnos/findings/scenarios.py`, `docs/scenarios/`, `tests/test_scenarios.py`): scenario answer keys and `score_investigation` validate deterministic investigations against Scenario 1 (7-Zip install), Scenario 2 (EICAR + Allow), and Scenario 3 (log clear + service + recorder gap), including the expected answered/partly/missing status.
 - VERIFIED (code: `tests/test_playbook.py`): a guard test checks summaries, lineage, the rendered timeline, and raw XML for selected forbidden words/content. It does not check caveats or prove every unsafe change would be caught.
 - VERIFIED (code: `src/ichnos/live.py`, `src/ichnos/tools/registry.py`, `src/ichnos/cli.py`): opt-in Level 1 live snapshot (`live_processes`, `live_connections`, `startup_items`, and `ichnos snapshot`) captures bounded, UTC-timestamped snapshots of running processes (`psutil`), network connections/listeners with owning PIDs, and Windows Run/RunOnce/Startup-folder entries while reporting unavailable fields/sources.
 - VERIFIED (code: `src/ichnos/targeted.py`, `src/ichnos/tools/registry.py`, `src/ichnos/tools/runner.py`): L1 `scan_download_tags` and L2 named-target tools (`hash_file`, `signature_check`, `yara_scan`) validate regular non-symlink targets, hash before analysis, enforce permission levels and bounds, audit every call, and persist L2 outputs as `tool_analysis` events (`source="targeted_analysis"`).
-- VERIFIED (tests): `python -m pytest -q` passes 171 tests.
+- VERIFIED (tests): `python -m pytest -q` passes 188 tests.
 
 ## What is in progress
 
@@ -35,7 +35,6 @@
 
 ## Next steps
 
-- TODO (author): add `coverage_gaps(start, end)` that brings together sensor-health events, the active Sysmon configuration hash, and the oldest available record for each collection run.
 - TODO (author): add services, scheduled tasks, and persistence snapshots; browser history is moved to Phase 2 as an optional plugin. See `stage-needs.md`.
 - TODO (author): add evidence deduplication before counts, schema/collector-version tracking, and format-drift warnings.
 - TODO (author): evaluate the deterministic playbook against scenario answer keys before comparing an AI investigator with it.

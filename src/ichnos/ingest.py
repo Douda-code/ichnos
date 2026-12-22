@@ -181,47 +181,60 @@ def ingest_all(store: SQLiteStore, settings: Settings) -> dict[str, IngestReport
 
     results: dict[str, IngestReport | str] = {}
     for source in settings.enabled_sources:
-        collected_at = datetime.now(timezone.utc)
+        started_at = datetime.now(timezone.utc)
         event_source = _COLLECTOR_TO_EVENT_SOURCE.get(source, source)
         try:
             spec = COLLECTORS.get(source)
             if spec is None:
                 err = f"Unknown collector source: {source}"
                 results[source] = err
+                completed_at = datetime.now(timezone.utc)
                 store.record_collection_run(
                     source=event_source,
-                    collected_at=collected_at,
+                    collected_at=started_at,
                     oldest_available=None,
                     newest_available=None,
                     config_hash=None,
                     inserted=0,
                     duplicates=0,
                     errors=[err],
+                    started_at=started_at,
+                    completed_at=completed_at,
+                    status="failed",
                 )
                 continue
             report = spec.ingest(store, settings)
+            completed_at = datetime.now(timezone.utc)
             results[source] = report
             store.record_collection_run(
                 source=event_source,
-                collected_at=collected_at,
+                collected_at=started_at,
                 oldest_available=report.oldest_available,
                 newest_available=report.newest_available,
                 config_hash=report.config_hash,
                 inserted=report.inserted,
                 duplicates=report.duplicates,
                 errors=report.errors,
+                started_at=started_at,
+                completed_at=completed_at,
+                recording_start=report.oldest_available,
+                recording_end=report.newest_available,
             )
         except Exception as exc:
             err = str(exc) or type(exc).__name__
+            completed_at = datetime.now(timezone.utc)
             results[source] = err
             store.record_collection_run(
                 source=event_source,
-                collected_at=collected_at,
+                collected_at=started_at,
                 oldest_available=None,
                 newest_available=None,
                 config_hash=None,
                 inserted=0,
                 duplicates=0,
                 errors=[err],
+                started_at=started_at,
+                completed_at=completed_at,
+                status="failed",
             )
     return results

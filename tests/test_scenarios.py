@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from ichnos.findings.engine import run_investigation
-from ichnos.findings.models import Anchor
+from ichnos.findings.models import Anchor, Finding, InvestigationResult
 from ichnos.findings.render import render_investigation
 from ichnos.findings.scenarios import (
     ScenarioAnswerKey,
@@ -55,7 +56,10 @@ def _ev(
 
 def _coverage_brackets() -> list[Event]:
     events: list[Event] = []
-    for source in ("sysmon", "defender", "windows_eventlog", "zone_identifier"):
+    for source in (
+        "sysmon", "defender", "windows_eventlog", "zone_identifier",
+        "windows_wfp", "windows_services", "scheduled_tasks", "targeted_analysis",
+    ):
         events.append(_ev(f"{source}-old", source, "baseline", -7200))
         events.append(
             _ev(
@@ -69,6 +73,24 @@ def _coverage_brackets() -> list[Event]:
             )
         )
     return events
+
+
+def _record_coverage_runs(store: SQLiteStore) -> None:
+    for source in (
+        "sysmon", "defender", "windows_eventlog", "zone_identifier",
+        "windows_wfp", "windows_services", "scheduled_tasks", "targeted_analysis",
+    ):
+        store.record_collection_run(
+            source=source,
+            collected_at=BASE,
+            started_at=BASE,
+            completed_at=BASE,
+            oldest_available=BASE - timedelta(hours=2),
+            newest_available=BASE + timedelta(hours=2),
+            config_hash=None,
+            inserted=0,
+            duplicates=0,
+        )
 
 
 def test_scenario_1_normal_7zip_install_passes_answer_key() -> None:
@@ -161,8 +183,9 @@ def test_scenario_1_normal_7zip_install_passes_answer_key() -> None:
                 "Q3", "C", "What network activity occurred?", "partly",
                 required_rule_ids=("network_activity",),
                 required_evidence_ids=("s1-net",),
-                required_claim_terms=("program name and time",),
+                required_claim_terms=("time window only",),
                 required_caveat_terms=("configuration rule matches",),
+                required_partial_terms=("time window only",),
             ),
             ScenarioQuestion(
                 "Q4", "D", "What system changes occurred?", "answered",
@@ -175,6 +198,7 @@ def test_scenario_1_normal_7zip_install_passes_answer_key() -> None:
 
     with SQLiteStore() as store:
         store.add_many(events)
+        _record_coverage_runs(store)
         result = run_investigation(Query(store), Anchor("window", None, BASE - timedelta(seconds=30), BASE + timedelta(seconds=30)))
 
     score = score_investigation(result, key)
@@ -267,18 +291,22 @@ def test_scenario_2_eicar_quarantine_and_allow_passes_answer_key() -> None:
                 required_rule_ids=("network_activity",),
                 required_evidence_ids=("s2-wfp",),
                 required_claim_terms=("89.238.73.97:443", "5156/5154"),
+                required_caveat_terms=("program name and time",),
+                required_partial_terms=("program name and time",),
             ),
             ScenarioQuestion(
                 "Q4", "D", "Did Defender threat settings change?", "partly",
                 required_rule_ids=("threat_setting_changed",),
                 required_evidence_ids=("s2-def-5007", "s2-def-1116"),
                 required_claim_terms=("no user or process",),
+                required_partial_terms=("no user or process",),
             ),
         ),
     )
 
     with SQLiteStore() as store:
         store.add_many(events)
+        _record_coverage_runs(store)
         anchor = Anchor("detection", detection, BASE - timedelta(seconds=60), BASE + timedelta(seconds=60))
         result = run_investigation(Query(store), anchor)
 
@@ -287,6 +315,7 @@ def test_scenario_2_eicar_quarantine_and_allow_passes_answer_key() -> None:
     rendered = render_investigation(result)
     assert_no_forbidden_words(rendered)
     assert "token=abc" not in rendered
+    assert all(item.status_matched for item in score.question_scores)
 
 
 def test_scenario_3_log_clear_persistence_and_gap_passes_answer_key() -> None:
@@ -367,9 +396,50 @@ def test_scenario_3_log_clear_persistence_and_gap_passes_answer_key() -> None:
 
     with SQLiteStore() as store:
         store.add_many(events)
+        _record_coverage_runs(store)
         result = run_investigation(Query(store), Anchor("window", None, BASE - timedelta(seconds=30), BASE + timedelta(seconds=30)))
 
     score = score_investigation(result, key)
     assert score.passed, score
     rendered = render_investigation(result)
     assert_no_forbidden_words(rendered)
+
+
+def test_scenario_expected_status_is_scored_not_just_reported() -> None:
+    result = InvestigationResult(
+        anchor=Anchor("window", None, BASE, BASE),
+        findings=(
+            Finding(
+                rule_id="network_activity",
+                claim="Recorded connection; attribution is by program name and time.",
+                evidence=("network-event",),
+                strength="weak",
+                benign_alternatives=(),
+                required_sources=("sysmon",),
+                coverage_status="covered",
+                needed_followup="",
+            ),
+        ),
+        checks=(),
+        outcome="indicators_present",
+        coverage_caveats=("Attribution by program name and time is not process-instance identity.",),
+    )
+    question = ScenarioQuestion(
+        "Q1",
+        "C",
+        "Which program connected?",
+        "answered",
+        required_rule_ids=("network_activity",),
+        required_evidence_ids=("network-event",),
+        required_claim_terms=("recorded connection",),
+        required_partial_terms=("program name and time",),
+    )
+    key = ScenarioAnswerKey("status-check", "Status check", "indicators_present", (question,))
+
+    score = score_investigation(result, key)
+
+    assert not score.passed
+    assert score.question_scores[0].actual_status == "partly"
+    assert not score.question_scores[0].status_matched
+    partly_key = replace(key, questions=(replace(question, expected_status="partly"),))
+    assert score_investigation(result, partly_key).passed

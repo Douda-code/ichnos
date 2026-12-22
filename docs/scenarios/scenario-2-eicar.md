@@ -18,7 +18,7 @@
 - **Q3 (Step C — Network):** What connections occurred near the download, and what cannot be confirmed?
   - Expected status: `partly`
   - Required rule: `network_activity`
-  - Required caveat: program-name attribution / reverse-lookup or unlogged DNS
+  - Required caveat: program-name-and-time joins are weaker than process-instance or full-path/hash matches; destination names may be reverse lookups or unlogged DNS
 - **Q4 (Step D — What changed?):** Did Defender's per-threat default action change, and is the actor known?
   - Expected status: `partly` (setting change `ThreatIDDefaultAction` recorded, actor unknown)
   - Required rule: `threat_setting_changed`

@@ -18,6 +18,7 @@ class ScenarioQuestion:
     required_evidence_ids: tuple[str, ...] = ()
     required_claim_terms: tuple[str, ...] = ()
     required_caveat_terms: tuple[str, ...] = ()
+    required_partial_terms: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,8 @@ class QuestionScore:
     missing_evidence: tuple[str, ...]
     missing_claims: tuple[str, ...]
     missing_caveats: tuple[str, ...]
+    actual_status: QuestionStatus | None = None
+    status_matched: bool = True
 
 
 @dataclass(frozen=True)
@@ -63,6 +66,7 @@ def score_investigation(result: InvestigationResult, key: ScenarioAnswerKey) -> 
             *result.coverage_caveats,
             *(check.checked for check in result.checks),
             *(reason for check in result.checks for reason in check.coverage_reasons),
+            *(finding.claim for finding in result.findings),
             *(finding.needed_followup for finding in result.findings),
             *(finding.routine_note or "" for finding in result.findings),
         ]
@@ -101,8 +105,30 @@ def score_investigation(result: InvestigationResult, key: ScenarioAnswerKey) -> 
             term for term in question.required_caveat_terms if term.casefold() not in caveat_blob
         )
 
+        answer_requirements = (
+            len(question.required_rule_ids)
+            + len(question.required_evidence_ids)
+            + len(question.required_claim_terms)
+        )
+        satisfied_requirements = answer_requirements - (
+            len(missing_rules) + len(missing_evidence) + len(missing_claims)
+        )
+        partial_status = any(
+            term.casefold() in claim_blob or term.casefold() in caveat_blob
+            for term in question.required_partial_terms
+        )
+        if answer_requirements == 0 or satisfied_requirements == 0:
+            actual_status: QuestionStatus = "missing"
+        elif satisfied_requirements < answer_requirements:
+            actual_status = "partly"
+        elif partial_status:
+            actual_status = "partly"
+        else:
+            actual_status = "answered"
+        status_matched = actual_status == question.expected_status
         passed = (
-            not missing_rules
+            status_matched
+            and not missing_rules
             and not missing_evidence
             and not missing_claims
             and not missing_caveats
@@ -112,6 +138,8 @@ def score_investigation(result: InvestigationResult, key: ScenarioAnswerKey) -> 
                 question_id=question.question_id,
                 step=question.step,
                 expected_status=question.expected_status,
+                actual_status=actual_status,
+                status_matched=status_matched,
                 passed=passed,
                 missing_rules=missing_rules,
                 missing_evidence=missing_evidence,

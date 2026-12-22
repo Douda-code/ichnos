@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 
 from ichnos.integrity import (
     GENESIS_HASH,
     ChainVerification,
+    IntegrityError,
     IntegrityReport,
     canonical_audit_payload,
+    canonical_collection_run_payload,
     canonical_event_payload,
     compute_chain_hash,
+    make_trusted_export,
+    verify_trusted_export,
 )
 from ichnos.schema.event import Event
 from ichnos.tools.audit import ensure_audit_table, params_to_json
@@ -58,13 +63,20 @@ CREATE INDEX IF NOT EXISTS idx_events_category ON events(category);
 CREATE TABLE IF NOT EXISTS collection_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     collected_at TEXT NOT NULL,
+    started_at TEXT,
+    completed_at TEXT,
     source TEXT NOT NULL,
     oldest_available TEXT,
     newest_available TEXT,
+    recording_start TEXT,
+    recording_end TEXT,
+    status TEXT NOT NULL DEFAULT 'success',
     config_hash TEXT,
     inserted INTEGER NOT NULL,
     duplicates INTEGER NOT NULL,
-    errors_json TEXT NOT NULL
+    errors_json TEXT NOT NULL,
+    prev_hash TEXT,
+    entry_hash TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_collection_runs_source_id ON collection_runs(source, id);
 """
@@ -90,6 +102,7 @@ class SQLiteStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._ensure_event_chain_columns()
+        self._ensure_collection_run_columns()
         ensure_audit_table(self._conn)
 
     def _ensure_event_chain_columns(self) -> None:
@@ -107,6 +120,25 @@ class SQLiteStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_events_chain_seq ON events(chain_seq)"
         )
+        self._conn.commit()
+
+    def _ensure_collection_run_columns(self) -> None:
+        existing = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(collection_runs)").fetchall()
+        }
+        migrations = (
+            ("started_at", "TEXT"),
+            ("completed_at", "TEXT"),
+            ("recording_start", "TEXT"),
+            ("recording_end", "TEXT"),
+            ("status", "TEXT"),
+            ("prev_hash", "TEXT"),
+            ("entry_hash", "TEXT"),
+        )
+        for column, col_type in migrations:
+            if column not in existing:
+                self._conn.execute(f"ALTER TABLE collection_runs ADD COLUMN {column} {col_type}")
         self._conn.commit()
 
     def __enter__(self) -> SQLiteStore:
@@ -470,28 +502,187 @@ class SQLiteStore:
 
         return ChainVerification(ok=True, checked=len(rows), head_hash=head_hash)
 
+    def verify_collection_run_chain(self) -> ChainVerification:
+        """Verify the append-only hash chain across collection-run metadata."""
+        rows = self._conn.execute(
+            """SELECT id, collected_at, started_at, completed_at, source,
+                      oldest_available, newest_available, recording_start,
+                      recording_end, status, config_hash, inserted, duplicates,
+                      errors_json, prev_hash, entry_hash
+               FROM collection_runs ORDER BY id ASC"""
+        ).fetchall()
+        if not rows:
+            return ChainVerification(ok=True, checked=0, head_hash=None)
+
+        expected_id = 1
+        expected_prev = GENESIS_HASH
+        head_hash: str | None = None
+        for row in rows:
+            row_id = int(row["id"])
+            prev_hash = row["prev_hash"]
+            entry_hash = row["entry_hash"]
+            if prev_hash is None or entry_hash is None:
+                return ChainVerification(
+                    ok=False,
+                    checked=expected_id - 1,
+                    head_hash=head_hash,
+                    broken_at=row_id,
+                    broken_id=str(row_id),
+                    reason="missing collection-run hash-chain metadata",
+                )
+            if row_id != expected_id:
+                return ChainVerification(
+                    ok=False,
+                    checked=expected_id - 1,
+                    head_hash=head_hash,
+                    broken_at=row_id,
+                    broken_id=str(row_id),
+                    reason="collection-run chain sequence gap or reorder",
+                )
+            if str(prev_hash) != expected_prev:
+                return ChainVerification(
+                    ok=False,
+                    checked=expected_id - 1,
+                    head_hash=head_hash,
+                    broken_at=row_id,
+                    broken_id=str(row_id),
+                    reason="collection-run chain previous-hash mismatch",
+                )
+            expected_hash = compute_chain_hash(
+                expected_prev,
+                canonical_collection_run_payload(
+                    collected_at=str(row["collected_at"]),
+                    started_at=str(row["started_at"] or row["collected_at"]),
+                    completed_at=str(row["completed_at"] or row["collected_at"]),
+                    source=str(row["source"]),
+                    oldest_available=str(row["oldest_available"]) if row["oldest_available"] else None,
+                    newest_available=str(row["newest_available"]) if row["newest_available"] else None,
+                    recording_start=str(row["recording_start"]) if row["recording_start"] else None,
+                    recording_end=str(row["recording_end"]) if row["recording_end"] else None,
+                    status=str(row["status"] or "success"),
+                    config_hash=str(row["config_hash"]) if row["config_hash"] else None,
+                    inserted=int(row["inserted"]),
+                    duplicates=int(row["duplicates"]),
+                    errors_json=str(row["errors_json"]),
+                ),
+            )
+            if str(entry_hash) != expected_hash:
+                return ChainVerification(
+                    ok=False,
+                    checked=expected_id - 1,
+                    head_hash=head_hash,
+                    broken_at=row_id,
+                    broken_id=str(row_id),
+                    reason="collection-run payload hash mismatch",
+                )
+            head_hash = expected_hash
+            expected_prev = expected_hash
+            expected_id += 1
+
+        return ChainVerification(ok=True, checked=len(rows), head_hash=head_hash)
+
     def verify_integrity(self) -> IntegrityReport:
-        """Verify both event and audit hash chains."""
+        """Verify event, audit, and collection-run hash chains."""
         events = self.verify_event_chain()
         audit = self.verify_audit_chain()
-        if events.ok and audit.ok:
+        collection_runs = self.verify_collection_run_chain()
+        if events.ok and audit.ok and collection_runs.ok:
             return IntegrityReport(
                 ok=True,
                 events=events,
                 audit=audit,
-                summary=f"verified ({events.checked} events, {audit.checked} audit entries)",
+                collection_runs=collection_runs,
+                summary=(
+                    f"verified ({events.checked} events, {audit.checked} audit entries, "
+                    f"{collection_runs.checked} collection runs)"
+                ),
             )
         issues: list[str] = []
         if not events.ok:
             issues.append(f"events chain failed ({events.reason} at {events.broken_id})")
         if not audit.ok:
             issues.append(f"audit chain failed ({audit.reason} at {audit.broken_id})")
+        if not collection_runs.ok:
+            issues.append(
+                f"collection-run chain failed ({collection_runs.reason} at {collection_runs.broken_id})"
+            )
         return IntegrityReport(
             ok=False,
             events=events,
             audit=audit,
+            collection_runs=collection_runs,
             summary="; ".join(issues),
         )
+
+    def require_integrity(self) -> None:
+        """Raise an explicit error unless every protected record chain is valid."""
+        report = self.verify_integrity()
+        if not report.ok:
+            raise IntegrityError(f"evidence integrity failure: {report.summary}")
+
+    def create_trusted_export(self, path: str | Path, key: str | bytes) -> dict[str, object]:
+        """Create an HMAC-signed external checkpoint of all in-database chain tips."""
+        report = self.verify_integrity()
+        if not report.ok:
+            raise IntegrityError(f"refusing to export unverified evidence: {report.summary}")
+        document = make_trusted_export(
+            key=key,
+            event_count=report.events.checked,
+            event_head=report.events.head_hash,
+            audit_count=report.audit.checked,
+            audit_head=report.audit.head_hash,
+            collection_count=report.collection_runs.checked,
+            collection_head=report.collection_runs.head_hash,
+            created_at=datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z"),
+        )
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return document
+
+    def verify_trusted_export(self, path: str | Path, key: str | bytes) -> tuple[bool, str]:
+        """Verify an external export signature, then compare its tips to the live database."""
+        try:
+            document = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return False, f"cannot read trusted export: {type(exc).__name__}"
+        if not isinstance(document, dict):
+            return False, "trusted export must contain a JSON object"
+        signed, reason = verify_trusted_export(document, key=key)
+        if not signed:
+            return False, reason
+        report = self.verify_integrity()
+        if not report.ok:
+            return False, f"live database integrity failure: {report.summary}"
+        mismatches: list[str] = []
+        if int(document["event_count"]) != report.events.checked:
+            mismatches.append("event count")
+        if document["event_head"] != report.events.head_hash:
+            mismatches.append("event tail")
+        if int(document["audit_count"]) != report.audit.checked:
+            mismatches.append("audit count")
+        if document["audit_head"] != report.audit.head_hash:
+            mismatches.append("audit tail")
+        if int(document["collection_count"]) != report.collection_runs.checked:
+            mismatches.append("collection-run count")
+        if document["collection_head"] != report.collection_runs.head_hash:
+            mismatches.append("collection-run tail")
+        if mismatches:
+            return False, "trusted export mismatch: " + ", ".join(mismatches)
+        return True, "trusted export and live database verified"
+
+    # Explicit aliases for callers that prefer checkpoint/export terminology.
+    def create_external_checkpoint(self, path: str | Path, key: str | bytes) -> dict[str, object]:
+        return self.create_trusted_export(path, key)
+
+    def export_trusted_checkpoint(self, path: str | Path, key: str | bytes) -> dict[str, object]:
+        return self.create_trusted_export(path, key)
+
+    def verify_external_checkpoint(self, path: str | Path, key: str | bytes) -> tuple[bool, str]:
+        return self.verify_trusted_export(path, key)
+
+    def verify_trusted_checkpoint(self, path: str | Path, key: str | bytes) -> tuple[bool, str]:
+        return self.verify_trusted_export(path, key)
 
     def record_collection_run(
         self,
@@ -504,28 +695,93 @@ class SQLiteStore:
         inserted: int,
         duplicates: int,
         errors: list[str] | tuple[str, ...] = (),
+        started_at: datetime | None = None,
+        completed_at: datetime | None = None,
+        recording_start: datetime | None = None,
+        recording_end: datetime | None = None,
+        status: str | None = None,
     ) -> None:
-        """Append metadata for one collection run (oldest record, config hash, counts)."""
+        """Append collection outcome and the source-specific interval read by the run."""
         _require_utc_window(collected_at)
-        if oldest_available is not None:
-            _require_utc_window(oldest_available)
-        if newest_available is not None:
-            _require_utc_window(newest_available)
+        started_at = started_at or collected_at
+        completed_at = completed_at or collected_at
+        recording_start = recording_start if recording_start is not None else oldest_available
+        recording_end = recording_end if recording_end is not None else newest_available
+        for value in (
+            started_at,
+            completed_at,
+            oldest_available,
+            newest_available,
+            recording_start,
+            recording_end,
+        ):
+            if value is not None:
+                _require_utc_window(value)
+        if completed_at < started_at:
+            raise ValueError("collection completion must not precede its start")
+        if (
+            recording_start is not None
+            and recording_end is not None
+            and recording_end < recording_start
+        ):
+            raise ValueError("recording interval end must not precede its start")
+        normalized_errors = [str(err)[:300] for err in list(errors)[:20]]
+        run_status = status or ("failed" if normalized_errors else "success")
+        if run_status not in {"success", "failed"}:
+            raise ValueError("collection run status must be 'success' or 'failed'")
         with self._conn:
+            last = self._conn.execute(
+                "SELECT entry_hash FROM collection_runs ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            prev_hash = str(last["entry_hash"]) if last is not None and last["entry_hash"] else GENESIS_HASH
+            collected_text = _serialize_ts(collected_at)
+            started_text = _serialize_ts(started_at)
+            completed_text = _serialize_ts(completed_at)
+            oldest_text = _serialize_ts(oldest_available) if oldest_available else None
+            newest_text = _serialize_ts(newest_available) if newest_available else None
+            recording_start_text = _serialize_ts(recording_start) if recording_start else None
+            recording_end_text = _serialize_ts(recording_end) if recording_end else None
+            errors_json = json.dumps(normalized_errors)
+            entry_hash = compute_chain_hash(
+                prev_hash,
+                canonical_collection_run_payload(
+                    collected_at=collected_text,
+                    started_at=started_text,
+                    completed_at=completed_text,
+                    source=source,
+                    oldest_available=oldest_text,
+                    newest_available=newest_text,
+                    recording_start=recording_start_text,
+                    recording_end=recording_end_text,
+                    status=run_status,
+                    config_hash=config_hash,
+                    inserted=int(inserted),
+                    duplicates=int(duplicates),
+                    errors_json=errors_json,
+                ),
+            )
             self._conn.execute(
                 """INSERT INTO collection_runs
-                   (collected_at, source, oldest_available, newest_available,
-                    config_hash, inserted, duplicates, errors_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (collected_at, started_at, completed_at, source, oldest_available,
+                    newest_available, recording_start, recording_end, status,
+                    config_hash, inserted, duplicates, errors_json, prev_hash, entry_hash)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    _serialize_ts(collected_at),
+                    collected_text,
+                    started_text,
+                    completed_text,
                     source,
-                    _serialize_ts(oldest_available) if oldest_available else None,
-                    _serialize_ts(newest_available) if newest_available else None,
+                    oldest_text,
+                    newest_text,
+                    recording_start_text,
+                    recording_end_text,
+                    run_status,
                     config_hash,
                     int(inserted),
                     int(duplicates),
-                    json.dumps([str(err)[:300] for err in list(errors)[:20]]),
+                    errors_json,
+                    prev_hash,
+                    entry_hash,
                 ),
             )
 
@@ -538,32 +794,43 @@ class SQLiteStore:
         bounded_limit = max(0, min(int(limit), 500))
         if source is None:
             rows = self._conn.execute(
-                """SELECT id, collected_at, source, oldest_available, newest_available,
-                          config_hash, inserted, duplicates, errors_json
+                """SELECT id, collected_at, started_at, completed_at, source,
+                          oldest_available, newest_available, recording_start,
+                          recording_end, status, config_hash, inserted, duplicates, errors_json
                    FROM collection_runs ORDER BY id DESC LIMIT ?""",
                 (bounded_limit,),
             ).fetchall()
         else:
             rows = self._conn.execute(
-                """SELECT id, collected_at, source, oldest_available, newest_available,
-                          config_hash, inserted, duplicates, errors_json
+                """SELECT id, collected_at, started_at, completed_at, source,
+                          oldest_available, newest_available, recording_start,
+                          recording_end, status, config_hash, inserted, duplicates, errors_json
                    FROM collection_runs WHERE source = ? ORDER BY id DESC LIMIT ?""",
                 (source, bounded_limit),
             ).fetchall()
-        return [
-            {
+        results: list[dict[str, object]] = []
+        for row in rows:
+            errors = list(json.loads(row["errors_json"]))
+            collected_at = _parse_ts(row["collected_at"])
+            recording_start = row["recording_start"] or row["oldest_available"]
+            recording_end = row["recording_end"] or row["newest_available"]
+            results.append({
                 "id": int(row["id"]),
-                "collected_at": _parse_ts(row["collected_at"]),
+                "collected_at": collected_at,
+                "started_at": _parse_ts(row["started_at"]) if row["started_at"] else collected_at,
+                "completed_at": _parse_ts(row["completed_at"]) if row["completed_at"] else collected_at,
                 "source": str(row["source"]),
                 "oldest_available": _parse_ts(row["oldest_available"]) if row["oldest_available"] else None,
                 "newest_available": _parse_ts(row["newest_available"]) if row["newest_available"] else None,
+                "recording_start": _parse_ts(recording_start) if recording_start else None,
+                "recording_end": _parse_ts(recording_end) if recording_end else None,
+                "status": str(row["status"]) if row["status"] else ("failed" if errors else "success"),
                 "config_hash": str(row["config_hash"]) if row["config_hash"] else None,
                 "inserted": int(row["inserted"]),
                 "duplicates": int(row["duplicates"]),
-                "errors": list(json.loads(row["errors_json"])),
-            }
-            for row in rows
-        ]
+                "errors": errors,
+            })
+        return results
 
     def latest_config_hash(self, source: str = "sysmon") -> str | None:
         """Return the most recently recorded non-empty configuration hash for a source."""

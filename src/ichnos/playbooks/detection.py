@@ -27,6 +27,7 @@ class Report:
 
 
 def run_detection_playbook(query: Query, detection: Event) -> Report:
+    query.require_integrity()
     chain = query.detection_chain(detection)
 
     lineage = _build_lineage(query, chain.process)
@@ -79,27 +80,62 @@ def run_detection_playbook(query: Query, detection: Event) -> Report:
                     add_entry(_download_evidence_entry(ev))
                     dns_evidence_count += 1
 
-        process_names = {
-            _image_file_name(normalized).casefold()
-            for value in (
-                chain.process.image if chain.process is not None else None,
-                chain.process.parent_image if chain.process is not None else None,
-            )
-            if (normalized := normalize_image(value)) is not None
-            and _image_file_name(normalized)
-        }
-        if process_names:
+        candidate_paths: set[str] = set()
+        candidate_hashes: set[str] = set()
+        path_hashes: dict[str, set[str]] = {}
+        process_guids = {ev.process_guid for ev in lineage if ev.process_guid}
+        for process in lineage:
+            normalized = normalize_image(process.image)
+            if normalized:
+                path = normalized.casefold()
+                candidate_paths.add(path)
+                if process.file_hash:
+                    path_hashes.setdefault(path, set()).add(process.file_hash.casefold())
+                    candidate_hashes.add(process.file_hash.casefold())
+            parent_image = normalize_image(process.parent_image)
+            if parent_image:
+                candidate_paths.add(parent_image.casefold())
+        if chain.process is not None and chain.process.parent_image:
+            parent_image = normalize_image(chain.process.parent_image)
+            if parent_image:
+                candidate_paths.add(parent_image.casefold())
+
+        if candidate_paths or candidate_hashes or process_guids:
             net_events = query.events_in_window(
                 evidence_start,
                 evidence_end,
                 category="network_connect",
             )
-            matched = [
-                ev for ev in net_events
-                if ev.event_id not in seen_entry_ids
-                and (normalized := normalize_image(ev.image)) is not None
-                and _image_file_name(normalized).casefold() in process_names
-            ]
+            matched: list[tuple[Event, str]] = []
+            for ev in net_events:
+                if ev.event_id in seen_entry_ids:
+                    continue
+                if ev.process_guid:
+                    if ev.process_guid in process_guids:
+                        matched.append((ev, "process instance"))
+                    continue
+
+                normalized = normalize_image(ev.image)
+                event_path = normalized.casefold() if normalized else None
+                event_hash = ev.file_hash.casefold() if ev.file_hash else None
+                if event_path in candidate_paths:
+                    known_hashes = path_hashes.get(event_path, set())
+                    if event_hash and known_hashes and event_hash not in known_hashes:
+                        continue
+                    matched.append((ev, "full image path"))
+                elif event_hash and event_hash in candidate_hashes:
+                    matched.append((ev, "file hash"))
+                elif normalized:
+                    matching_paths = {
+                        path
+                        for path in candidate_paths
+                        if _image_file_name(path).casefold() == _image_file_name(normalized).casefold()
+                    }
+                    if len(matching_paths) == 1:
+                        known_hashes = path_hashes.get(next(iter(matching_paths)), set())
+                        if event_hash and known_hashes and event_hash not in known_hashes:
+                            continue
+                        matched.append((ev, "program name and time"))
             network_groups = _network_activity_entries(matched)
             entries.extend(network_groups)
 
@@ -121,14 +157,14 @@ def run_detection_playbook(query: Query, detection: Event) -> Report:
     has_network_evidence = bool(network_groups) or any(
         entry.kind == "network_connect" for entry in entries
     )
-    if evidence_host and dns_evidence_count == 0:
+    if not has_network_evidence and (chain.process is not None or (evidence_host and dns_evidence_count == 0)):
+        caveats.append(
+            "No network event could be associated with the detected activity in the window (Sysmon only logs connections its configuration matches; records without a reliable identity or unique path are left unassociated)."
+        )
+    elif evidence_host and dns_evidence_count == 0:
         if has_network_evidence:
             caveats.append(
                 "Connections are listed by destination address. Sysmon does not record which name was looked up, and a browser may resolve names itself, so the download host cannot be confirmed from these."
-            )
-        else:
-            caveats.append(
-                "No network event from this program was recorded in the window (Sysmon only logs connections its configuration matches)."
             )
 
     ordered_entries = tuple(
@@ -272,10 +308,12 @@ def _image_file_name(image: str) -> str:
     return image.replace("/", "\\").rsplit("\\", 1)[-1]
 
 
-def _network_activity_entries(events: list[Event]) -> list[TimelineEntry]:
-    groups: dict[tuple[str, str, str], list[Event]] = {}
-    for event in events:
+def _network_activity_entries(events: list[tuple[Event, str]]) -> list[TimelineEntry]:
+    groups: dict[tuple[str, str, str, str, str], list[tuple[Event, str]]] = {}
+    for event, attribution in events:
         image_name = _image_file_name(event.image or "")
+        image_path = normalize_image(event.image) or ""
+        process_identity = event.process_guid or f"{image_path.casefold()}|{(event.file_hash or '').casefold()}"
         destination_ip = (
             event.details.get("DestinationIp")
             or event.details.get("destination_ip")
@@ -286,22 +324,34 @@ def _network_activity_entries(events: list[Event]) -> list[TimelineEntry]:
             or event.details.get("destination_port")
             or "(unknown port)"
         )
-        group_key = (image_name.casefold(), destination_ip, destination_port)
-        groups.setdefault(group_key, []).append(event)
+        group_key = (
+            process_identity,
+            attribution,
+            image_name.casefold(),
+            destination_ip,
+            destination_port,
+        )
+        groups.setdefault(group_key, []).append((event, attribution))
 
     ranked = sorted(
         groups.items(),
-        key=lambda item: (-len(item[1]), min(event.timestamp for event in item[1])),
+        key=lambda item: (-len(item[1]), min(event.timestamp for event, _ in item[1])),
     )[:15]
     entries: list[TimelineEntry] = []
-    for (_, destination_ip, destination_port), group in ranked:
-        ordered = sorted(group, key=lambda event: (event.timestamp, event.event_id))
+    for (_, attribution, _, destination_ip, destination_port), group in ranked:
+        ordered = sorted((event for event, _ in group), key=lambda event: (event.timestamp, event.event_id))
         first, last = ordered[0], ordered[-1]
-        image_name = _image_file_name(first.image or "")
+        image_name = _image_file_name(first.image or "") or "unknown program"
+        attribution_label = {
+            "process instance": "matched to the process instance",
+            "full image path": "matched by full image path, not process instance",
+            "file hash": "matched by file hash, not process instance",
+            "program name and time": "matched by program name and time, not by process instance",
+        }[attribution]
         summary = (
             f"Network: {_clean(image_name)} connected to {_clean(destination_ip)}:{_clean(destination_port)} "
             f"({len(ordered)} times, {first.timestamp.strftime('%H:%M:%S')} to {last.timestamp.strftime('%H:%M:%S')}) "
-            "(matched by program name and time, not by process instance)"
+            f"({attribution_label})"
         )
         entries.append(
             TimelineEntry(

@@ -53,6 +53,40 @@ def test_round_trip_all_fields() -> None:
         assert store.get("full") == event
 
 
+def test_collection_run_schema_migration_preserves_legacy_records(tmp_path) -> None:
+    db_path = tmp_path / "legacy-runs.db"
+    collected_at = "2026-10-19T12:00:00.000000Z"
+    with sqlite3.connect(db_path) as connection:
+        connection.execute(
+            """CREATE TABLE collection_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                collected_at TEXT NOT NULL,
+                source TEXT NOT NULL,
+                oldest_available TEXT,
+                newest_available TEXT,
+                config_hash TEXT,
+                inserted INTEGER NOT NULL,
+                duplicates INTEGER NOT NULL,
+                errors_json TEXT NOT NULL
+            )"""
+        )
+        connection.execute(
+            """INSERT INTO collection_runs
+               (collected_at, source, oldest_available, newest_available, config_hash,
+                inserted, duplicates, errors_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (collected_at, "sysmon", collected_at, collected_at, None, 0, 0, "[]"),
+        )
+
+    with SQLiteStore(str(db_path)) as store:
+        run = store.collection_runs("sysmon")[0]
+
+    assert run["status"] == "success"
+    assert run["started_at"] == run["completed_at"]
+    assert run["recording_start"] == run["oldest_available"]
+    assert run["recording_end"] == run["newest_available"]
+
+
 def test_optional_fields_and_details_round_trip() -> None:
     ts = _ts(2026, 1, 1, micro=1)
     event = _minimal(

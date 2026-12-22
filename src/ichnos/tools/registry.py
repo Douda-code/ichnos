@@ -235,6 +235,13 @@ def _coverage(query: Query, params: dict[str, object]) -> tuple[dict[str, object
             "oldest_stored": _utc_text(source.oldest_stored) if source.oldest_stored else None,
             "newest_stored": _utc_text(source.newest_stored) if source.newest_stored else None,
             "status": source.status,
+            "successful_runs": source.successful_runs,
+            "failed_runs": source.failed_runs,
+            "last_successful_run": _utc_text(source.last_successful_run) if source.last_successful_run else None,
+            "recording_intervals": [
+                {"start": _utc_text(interval_start), "end": _utc_text(interval_end)}
+                for interval_start, interval_end in source.recording_intervals[:MAX_ITEMS]
+            ],
             "reasons": [_bound(reason) for reason in reasons[:MAX_ITEMS]],
             "config_hash": source.config_hash,
             "events_of_interest": [_event_dict(event) for event in events[:MAX_ITEMS]],

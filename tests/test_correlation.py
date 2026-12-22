@@ -141,6 +141,33 @@ def test_process_for_detection_returns_closest_match_in_tolerance() -> None:
         assert got == second
 
 
+def test_process_for_detection_rejects_equally_close_distinct_instances() -> None:
+    detection = _defender_event(
+        "ambiguous-detection",
+        category="defender_detection",
+        source_event_id=1116,
+        detection_id="ambiguous",
+        threat_id="17463",
+        pid=1234,
+        process_start_utc="2026-10-25T21:52:12.503Z",
+    )
+    first = _sysmon_process(
+        "ambiguous-process-a",
+        pid=1234,
+        ts=datetime(2026, 10, 25, 21, 52, 12, 500000, tzinfo=timezone.utc),
+        guid="{instance-a}",
+    )
+    second = _sysmon_process(
+        "ambiguous-process-b",
+        pid=1234,
+        ts=datetime(2026, 10, 25, 21, 52, 12, 506000, tzinfo=timezone.utc),
+        guid="{instance-b}",
+    )
+    with SQLiteStore() as store:
+        store.add_many([first, second])
+        assert Query(store).process_for_detection(detection) is None
+
+
 def test_process_for_detection_returns_none_for_malformed_or_missing_start_time() -> None:
     detection_missing = _defender_event(
         "d4",

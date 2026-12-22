@@ -438,39 +438,73 @@ def network_activity(query: Query, anchor: Anchor, coverage: CoverageReport) -> 
     net_end = anchor.end + timedelta(seconds=120)
     related = related_processes(query, anchor)
     guids = {proc.process_guid for proc in related if proc.process_guid}
-    program_names = {
-        PureWindowsPath(img).name.casefold()
-        for proc in related
-        for img in (normalize_image(proc.image), normalize_image(proc.parent_image))
-        if img
-    }
+    related_paths: dict[str, set[str]] = {}
+    path_hashes: dict[str, set[str]] = {}
+    related_hashes: set[str] = set()
+    for process in related:
+        image = normalize_image(process.image)
+        if image:
+            image_path = image.casefold()
+            related_paths.setdefault(PureWindowsPath(image).name.casefold(), set()).add(image_path)
+            if process.file_hash:
+                path_hashes.setdefault(image_path, set()).add(process.file_hash.casefold())
+        parent_image = normalize_image(process.parent_image)
+        if parent_image:
+            related_paths.setdefault(PureWindowsPath(parent_image).name.casefold(), set()).add(
+                parent_image.casefold()
+            )
+        if process.file_hash:
+            related_hashes.add(process.file_hash.casefold())
 
+    network_categories = {"network_connect", "dns_query", "wfp_connection", "wfp_listen"}
+    candidates = query.events_in_window(net_start, net_end)
+    attribution: dict[str, str] = {}
     matched: dict[str, Event] = {}
-    for guid in guids:
-        for ev in query.events_for_process(guid):
-            if ev.category in {"network_connect", "dns_query", "wfp_connection", "wfp_listen"}:
-                matched[ev.event_id] = ev
+    for event in candidates:
+        if event.category not in network_categories:
+            continue
+        if event.process_guid:
+            if event.process_guid in guids:
+                matched[event.event_id] = event
+                attribution[event.event_id] = "process instance"
+            continue
 
-    for prog in sorted(program_names):
-        for ev in query.events_for_program(
-            prog,
-            net_start,
-            net_end,
-            categories=("network_connect", "dns_query", "wfp_connection", "wfp_listen"),
-        ):
-            matched.setdefault(ev.event_id, ev)
+        image = normalize_image(event.image)
+        image_path = image.casefold() if image else None
+        image_name = PureWindowsPath(image).name.casefold() if image else ""
+        event_hash = event.file_hash.casefold() if event.file_hash else None
+        known_paths = related_paths.get(image_name, set())
+        if image_path and image_path in known_paths:
+            known_hashes = path_hashes.get(image_path, set())
+            if event_hash and known_hashes and event_hash not in known_hashes:
+                continue
+            matched[event.event_id] = event
+            attribution[event.event_id] = "full image path"
+        elif event_hash and event_hash in related_hashes:
+            matched[event.event_id] = event
+            attribution[event.event_id] = "file hash"
+        elif len(known_paths) == 1:
+            known_hashes = path_hashes.get(next(iter(known_paths)), set())
+            if event_hash and known_hashes and event_hash not in known_hashes:
+                continue
+            matched[event.event_id] = event
+            attribution[event.event_id] = "program name and time"
 
     if anchor.kind == "window" or not related:
-        for cat in ("network_connect", "dns_query", "wfp_connection", "wfp_listen"):
-            for ev in query.events_in_window(anchor.start, anchor.end, category=cat):
-                matched.setdefault(ev.event_id, ev)
+        for event in query.events_in_window(anchor.start, anchor.end):
+            if event.category in network_categories:
+                matched.setdefault(event.event_id, event)
+                attribution.setdefault(event.event_id, "time window only")
 
     events = sorted(matched.values(), key=lambda ev: (ev.timestamp, ev.event_id))[:15]
     findings: list[Finding] = []
     if events:
         destinations: list[str] = []
         has_wfp = False
+        attribution_counts: dict[str, int] = {}
         for ev in events:
+            mode = attribution.get(ev.event_id, "time window only")
+            attribution_counts[mode] = attribution_counts.get(mode, 0) + 1
             if ev.category in {"wfp_connection", "wfp_listen"}:
                 has_wfp = True
             dest = (
@@ -485,10 +519,19 @@ def network_activity(query: Query, anchor: Anchor, coverage: CoverageReport) -> 
                 destinations.append(f"{dest}:{port}" if port else str(dest))
         dest_text = ", ".join(list(dict.fromkeys(destinations))[:8]) or "recorded endpoints"
         wfp_note = " Includes Security Filtering Platform (5156/5154) metadata." if has_wfp else ""
+        attribution_text = "; ".join(
+            f"{count} {mode}{' matches' if count != 1 else ' match'}"
+            + (
+                ", not confirmed to a process instance"
+                if mode != "process instance"
+                else ""
+            )
+            for mode, count in attribution_counts.items()
+        )
         findings.append(
             _finding(
                 "network_activity",
-                f"Recorded network or DNS activity involving {dest_text} (attribution may be by program name and time; destination hostnames can be reverse lookups).{wfp_note}",
+                f"Recorded network or DNS activity involving {dest_text}. Attribution: {attribution_text}. Destination hostnames can be reverse lookups.{wfp_note}",
                 tuple(ev.event_id for ev in events),
                 "weak",
                 ("Browsers, updaters, and background services contact servers routinely.",),
@@ -501,7 +544,7 @@ def network_activity(query: Query, anchor: Anchor, coverage: CoverageReport) -> 
 
 
 def system_changes(query: Query, anchor: Anchor, coverage: CoverageReport) -> RuleResult:
-    required = ("sysmon",)
+    required = ("sysmon", "windows_services", "scheduled_tasks")
     related = related_processes(query, anchor)
     guids = {proc.process_guid for proc in related if proc.process_guid}
     end = anchor.end + timedelta(seconds=600)
@@ -514,7 +557,6 @@ def system_changes(query: Query, anchor: Anchor, coverage: CoverageReport) -> Ru
     task_events = query.events_in_window(anchor.start, anchor.end, category="scheduled_task")[:15]
 
     findings: list[Finding] = []
-    status = _coverage_status(coverage, required)
     if file_events:
         names = [PureWindowsPath(ev.details.get("TargetFilename") or ev.details.get("target_file") or "file").name for ev in file_events]
         findings.append(
@@ -524,13 +566,21 @@ def system_changes(query: Query, anchor: Anchor, coverage: CoverageReport) -> Ru
                 tuple(ev.event_id for ev in file_events),
                 "weak",
                 ("Installers, browsers, and updaters write files during normal use.",),
-                required,
-                status,
+                ("sysmon",),
+                _coverage_status(coverage, ("sysmon",)),
                 "Review file locations and hashes for unexpected executables.",
             )
         )
     if service_events or task_events:
         combined = [*service_events, *task_events]
+        source_requirements = tuple(
+            source
+            for present, source in (
+                (bool(service_events), "windows_services"),
+                (bool(task_events), "scheduled_tasks"),
+            )
+            if present
+        )
         labels = [
             ev.details.get("service_name") or ev.details.get("task_name") or ev.category
             for ev in combined
@@ -542,8 +592,8 @@ def system_changes(query: Query, anchor: Anchor, coverage: CoverageReport) -> Ru
                 tuple(ev.event_id for ev in combined[:15]),
                 "weak",
                 ("Standard OS updates and installed software register services and scheduled tasks.",),
-                required,
-                status,
+                source_requirements,
+                _coverage_status(coverage, source_requirements),
                 "Verify the registered executable paths and trigger accounts.",
             )
         )
@@ -592,7 +642,7 @@ def targeted_analysis_results(query: Query, anchor: Anchor, coverage: CoverageRe
                 "weak",
                 ("A valid signature or empty YARA result does not guarantee a file is benign, and an unsigned file can still be legitimate.",),
                 ("targeted_analysis",),
-                "covered",
+                _coverage_status(coverage, ("targeted_analysis",)),
                 "Compare the file hash and signer against expected software sources.",
             )
         )

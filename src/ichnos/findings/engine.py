@@ -14,6 +14,21 @@ def run_investigation(
     anchor: Anchor,
     rules: list[Rule] | None = None,
 ) -> InvestigationResult:
+    integrity = query.verify_integrity()
+    if not integrity.ok:
+        note = f"Evidence integrity unknown: {integrity.summary}."
+        return InvestigationResult(
+            anchor=anchor,
+            findings=(),
+            checks=(),
+            outcome="insufficient_evidence",
+            coverage_caveats=(
+                note,
+                "In-memory inspection (Step E) is not included in stored event logs.",
+            ),
+            integrity_ok=False,
+            integrity_note=note,
+        )
     # Widen coverage because rules inspect nearby events around a point/window anchor.
     coverage = coverage_for_window(
         query,
