@@ -221,7 +221,7 @@ def test_bracketing_events_without_a_successful_run_do_not_prove_coverage() -> N
     assert any("timestamps alone do not prove" in reason for reason in result.reasons)
 
 
-def test_successful_run_without_a_recording_interval_is_distinguished() -> None:
+def test_successful_run_default_interval_uses_run_timing_not_events() -> None:
     report = _report(
         [],
         runs=[("windows_services", None, None, "success")],
@@ -229,8 +229,47 @@ def test_successful_run_without_a_recording_interval_is_distinguished() -> None:
     result = _source(report, "windows_services")
     assert result.status == "partial"
     assert result.successful_runs == 1
-    assert result.recording_intervals == ()
-    assert any("ran successfully during the window" in reason for reason in result.reasons)
+    assert result.recording_intervals == ((BASE, BASE),)
+    assert any("cover only part" in reason for reason in result.reasons)
+
+
+def test_nonempty_source_is_covered_by_collection_interval_not_event_bounds() -> None:
+    start = BASE
+    end = BASE + timedelta(minutes=1)
+    events = [
+        _event("outside-old", "windows_services", "service_change", start - timedelta(days=5)),
+        _event("within", "windows_services", "service_change", start + timedelta(seconds=30)),
+        _event("outside-new", "windows_services", "service_change", end + timedelta(days=5)),
+    ]
+    result = _source(
+        _report(
+            events,
+            start=start,
+            end=end,
+            runs=[("windows_services", start - timedelta(minutes=1), end + timedelta(minutes=1), "success")],
+        ),
+        "windows_services",
+    )
+    assert result.events_in_window == 1
+    assert result.status == "covered"
+    assert result.recording_intervals == (
+        (start - timedelta(minutes=1), end + timedelta(minutes=1)),
+    )
+
+
+def test_event_bounds_do_not_cover_window_without_successful_interval() -> None:
+    result = _source(
+        _report(
+            [
+                _event("before", "windows_services", "service_change", BASE - timedelta(hours=1)),
+                _event("after", "windows_services", "service_change", BASE + timedelta(hours=1)),
+            ],
+            runs=[("windows_services", BASE - timedelta(minutes=1), BASE, "success")],
+        ),
+        "windows_services",
+    )
+    assert result.status == "partial"
+    assert result.recording_intervals == ((BASE - timedelta(minutes=1), BASE),)
 
 
 def test_quiet_successful_collection_uses_observed_interval_without_event_span() -> None:

@@ -442,16 +442,8 @@ def _ingest_all_locked(store: SQLiteStore, settings: Settings) -> dict[str, Inge
                 errors=report.errors,
                 started_at=started_at,
                 completed_at=completed_at,
-                recording_start=(
-                    report.recording_start
-                    or report.oldest_available
-                    or started_at
-                ),
-                recording_end=(
-                    report.recording_end
-                    or report.newest_available
-                    or completed_at
-                ),
+                recording_start=report.recording_start or started_at,
+                recording_end=report.recording_end or completed_at,
                 status="failed" if report.errors else "success",
                 source_metadata=report.source_metadata,
             )

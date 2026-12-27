@@ -235,3 +235,55 @@ def test_quiet_ingest_records_collection_observation_interval(tmp_path: Path, mo
     assert run["recording_start"] == run["started_at"]
     assert run["recording_end"] == run["completed_at"]
     assert run["recording_start"] <= run["recording_end"]
+
+
+def test_ingest_keeps_event_bounds_separate_from_observation_interval(tmp_path: Path, monkeypatch) -> None:
+    event_time = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    event = Event(
+        event_id="old-service",
+        timestamp=event_time,
+        host="host",
+        source="windows_services",
+        source_event_id=1,
+        category="service_change",
+    )
+    monkeypatch.setitem(
+        COLLECTORS,
+        "services",
+        CollectorSpec(
+            name="services",
+            description="event-bound fixture",
+            requires_admin=False,
+            privacy_note="fixture",
+            ingest=lambda store, *_args: _add_event_and_report(store, event, event_time),
+        ),
+    )
+    settings = Settings(
+        data_dir=tmp_path,
+        db_path=tmp_path / "bounded.db",
+        downloads_root=None,
+        enabled_sources=("services",),
+    )
+
+    with SQLiteStore(str(settings.db_path)) as store:
+        ingest_all(store, settings)
+        run = store.collection_runs("windows_services", limit=1)[0]
+
+    assert run["oldest_available"] == event_time
+    assert run["newest_available"] == event_time
+    assert run["recording_start"] == run["started_at"]
+    assert run["recording_end"] == run["completed_at"]
+    assert run["recording_start"] != event_time
+
+
+def _add_event_and_report(store: SQLiteStore, event: Event, event_time: datetime) -> IngestReport:
+    store.add_new([event])
+    return IngestReport(
+        1,
+        0,
+        0,
+        0,
+        [],
+        oldest_available=event_time,
+        newest_available=event_time,
+    )

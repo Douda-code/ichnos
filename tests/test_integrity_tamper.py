@@ -218,7 +218,7 @@ def test_legacy_db_without_chain_columns_migrates_and_marks_unverified(tmp_path)
         assert check.broken_id == "old-1"
 
 
-def test_sysmon_config_identity_collection_runs_and_config_drift_coverage(tmp_path, monkeypatch, capsys) -> None:
+def test_sysmon_config_identity_runs_and_drift_do_not_use_event_bounds_for_coverage(tmp_path, monkeypatch, capsys) -> None:
     explicit_hash = "A" * 64
     found = read_sysmon_config_identity(
         runner=lambda *_a, **_kw: SimpleNamespace(
@@ -280,7 +280,12 @@ def test_sysmon_config_identity_collection_runs_and_config_drift_coverage(tmp_pa
         cov = coverage_for_window(Query(store), BASE - timedelta(minutes=1), BASE + timedelta(minutes=1))
         sysmon_cov = next(item for item in cov.sources if item.source == "sysmon")
         assert sysmon_cov.config_hash == "2" * 64
-        assert sysmon_cov.status == "partial"
+        assert sysmon_cov.status == "unknown"
+        assert sysmon_cov.recording_intervals
+        assert not any(
+            left < BASE + timedelta(minutes=1) and right >= BASE - timedelta(minutes=1)
+            for left, right in sysmon_cov.recording_intervals
+        )
         assert any("configuration hash changed" in reason for reason in sysmon_cov.reasons)
 
     config_file = tmp_path / "config.toml"

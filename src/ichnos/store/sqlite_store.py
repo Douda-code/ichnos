@@ -795,8 +795,8 @@ class SQLiteStore:
         _require_utc_window(collected_at)
         started_at = started_at or collected_at
         completed_at = completed_at or collected_at
-        recording_start = recording_start if recording_start is not None else oldest_available
-        recording_end = recording_end if recording_end is not None else newest_available
+        recording_start = recording_start if recording_start is not None else started_at
+        recording_end = recording_end if recording_end is not None else completed_at
         for value in (
             started_at,
             completed_at,
@@ -911,8 +911,6 @@ class SQLiteStore:
         for row in rows:
             errors = list(json.loads(row["errors_json"]))
             collected_at = _parse_ts(row["collected_at"])
-            recording_start = row["recording_start"] or row["oldest_available"]
-            recording_end = row["recording_end"] or row["newest_available"]
             results.append({
                 "id": int(row["id"]),
                 "collected_at": collected_at,
@@ -921,8 +919,8 @@ class SQLiteStore:
                 "source": str(row["source"]),
                 "oldest_available": _parse_ts(row["oldest_available"]) if row["oldest_available"] else None,
                 "newest_available": _parse_ts(row["newest_available"]) if row["newest_available"] else None,
-                "recording_start": _parse_ts(recording_start) if recording_start else None,
-                "recording_end": _parse_ts(recording_end) if recording_end else None,
+                "recording_start": _parse_ts(row["recording_start"]) if row["recording_start"] else None,
+                "recording_end": _parse_ts(row["recording_end"]) if row["recording_end"] else None,
                 "status": str(row["status"]) if row["status"] else ("failed" if errors else "success"),
                 "config_hash": str(row["config_hash"]) if row["config_hash"] else None,
                 "inserted": int(row["inserted"]),

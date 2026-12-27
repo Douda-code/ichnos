@@ -86,8 +86,35 @@ def test_collection_run_schema_migration_preserves_legacy_records(tmp_path) -> N
 
     assert run["status"] == "success"
     assert run["started_at"] == run["completed_at"]
-    assert run["recording_start"] == run["oldest_available"]
-    assert run["recording_end"] == run["newest_available"]
+    assert run["recording_start"] is None
+    assert run["recording_end"] is None
+
+
+def test_collection_run_round_trip_keeps_observation_and_evidence_bounds_separate() -> None:
+    started = _ts(2026, 10, 19, 12, 0)
+    completed = _ts(2026, 10, 19, 12, 5)
+    oldest = _ts(2026, 10, 1)
+    newest = _ts(2026, 10, 18)
+    with SQLiteStore() as store:
+        store.record_collection_run(
+            source="sysmon",
+            collected_at=started,
+            started_at=started,
+            completed_at=completed,
+            oldest_available=oldest,
+            newest_available=newest,
+            recording_start=started,
+            recording_end=completed,
+            config_hash=None,
+            inserted=2,
+            duplicates=0,
+        )
+        run = store.collection_runs("sysmon")[0]
+
+    assert run["recording_start"] == started
+    assert run["recording_end"] == completed
+    assert run["oldest_available"] == oldest
+    assert run["newest_available"] == newest
 
 
 def test_optional_fields_and_details_round_trip() -> None:

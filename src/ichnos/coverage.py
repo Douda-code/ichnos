@@ -159,16 +159,13 @@ def coverage_for_window(
 
         interval_covers_window = _intervals_cover(intervals, start, end)
         interval_overlaps_window = any(left < end and right >= start for left, right in intervals)
-        successful_run_in_window = any(
-            _run_time_overlaps(run, start, end) for run in successful
-        )
         failed_run_near_window = any(
             _run_time_overlaps(run, expanded_start, expanded_end) for run in failed
         )
 
         if interval_covers_window:
             status: CoverageStatus = "covered"
-        elif interval_overlaps_window or successful_run_in_window:
+        elif interval_overlaps_window:
             status = "partial"
         else:
             status = "unknown"
@@ -185,8 +182,6 @@ def coverage_for_window(
                 f"Successful {source} recording intervals range from {_format_time(first_start)} "
                 f"to {_format_time(last_end)} and cover only part of the requested window.",
             )
-        elif successful_run_in_window:
-            reasons.insert(0, f"{source} ran successfully during the window, but its recording interval does not span it.")
         else:
             reasons.insert(0, f"Successful {source} runs do not provide a recording interval for the requested window.")
 
