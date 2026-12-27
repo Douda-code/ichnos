@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from ichnos.findings.models import InvestigationResult, Outcome
+from ichnos.findings.models import Finding, InvestigationResult, Outcome
 
 QuestionStatus = Literal["answered", "partly", "missing"]
 
@@ -19,6 +19,8 @@ class ScenarioQuestion:
     required_claim_terms: tuple[str, ...] = ()
     required_caveat_terms: tuple[str, ...] = ()
     required_partial_terms: tuple[str, ...] = ()
+    forbidden_rule_ids: tuple[str, ...] = ()
+    forbidden_evidence_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,8 @@ class QuestionScore:
     missing_caveats: tuple[str, ...]
     actual_status: QuestionStatus | None = None
     status_matched: bool = True
+    unexpected_rules: tuple[str, ...] = ()
+    unexpected_evidence: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -55,7 +59,7 @@ class ScenarioScore:
 
 def score_investigation(result: InvestigationResult, key: ScenarioAnswerKey) -> ScenarioScore:
     """Score deterministic InvestigationResult output against a scenario answer key."""
-    findings_by_rule: dict[str, list] = {}
+    findings_by_rule: dict[str, list[Finding]] = {}
     all_evidence: set[str] = set()
     for finding in result.findings:
         findings_by_rule.setdefault(finding.rule_id, []).append(finding)
@@ -76,6 +80,14 @@ def score_investigation(result: InvestigationResult, key: ScenarioAnswerKey) -> 
     for question in key.questions:
         missing_rules = tuple(
             rule_id for rule_id in question.required_rule_ids if rule_id not in findings_by_rule
+        )
+        unexpected_rules = tuple(
+            rule_id for rule_id in question.forbidden_rule_ids if rule_id in findings_by_rule
+        )
+        unexpected_evidence = tuple(
+            event_id
+            for event_id in question.forbidden_evidence_ids
+            if any(event_id in finding.evidence for finding in result.findings)
         )
         if question.required_rule_ids:
             scoped_findings = [
@@ -132,6 +144,8 @@ def score_investigation(result: InvestigationResult, key: ScenarioAnswerKey) -> 
             and not missing_evidence
             and not missing_claims
             and not missing_caveats
+            and not unexpected_rules
+            and not unexpected_evidence
         )
         question_scores.append(
             QuestionScore(
@@ -145,6 +159,8 @@ def score_investigation(result: InvestigationResult, key: ScenarioAnswerKey) -> 
                 missing_evidence=missing_evidence,
                 missing_claims=missing_claims,
                 missing_caveats=missing_caveats,
+                unexpected_rules=unexpected_rules,
+                unexpected_evidence=unexpected_evidence,
             )
         )
 

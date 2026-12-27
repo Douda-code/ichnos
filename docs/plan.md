@@ -26,7 +26,7 @@ VERIFIED (code: `src/ichnos/`, `docs/status.md`): the implementation collects se
 - VERIFIED (code: `src/ichnos/schema/`, `store/`, `query/`): UTC event schema, SQLite storage, integrity verification and bounded query pivots are implemented.
 - VERIFIED (code: `src/ichnos/collectors/`): selected Sysmon IDs `1–5,8,10–16,19–23,25,26,255`; Defender `1116,1117,5007`; Windows log-clear `1102/104`; PowerShell 4104; Security `4624/4625/4688/4697/4698/4720/4732`; System 7045; and opt-in WFP `5156/5154` collectors exist. Collection remains dependent on host policy/configuration and retained logs.
 - VERIFIED (code: `src/ichnos/ingest.py`, `coverage.py`, `store/sqlite_store.py`): per-source collection results persist bounded retention-query metadata, actual observed record/time bounds, known Sysmon rule-group mappings and policy state in the collection-run hash chain. Retention or policy query failures remain explicitly unknown; config identity does not prove configured event coverage.
-- VERIFIED (code: `src/ichnos/findings/`, `playbooks/`): deterministic findings, coverage caveats, sanitized reports, baseline and scenario scoring are implemented. `facts.py` is a related-process helper, not a cross-source graph.
+- VERIFIED (code: `src/ichnos/findings/`, `playbooks/`): deterministic findings, coverage caveats, sanitized reports, provenance/date-backed baseline entries, typed evidence relations, burst grouping and scenario scoring are implemented. `facts.py` emits conservative file/process/endpoint/account/persistence relations; it does not perform broad identity resolution.
 - VERIFIED (code: `src/ichnos/live.py`, `targeted.py`, `tools/`, `cli.py`): opt-in live snapshots, bounded named-file analysis, L0–L3 policy descriptions, audit records and associated CLI commands exist. L3 response actions are planned/refused, not implemented.
 
 ### Kernel and pluggable roles
@@ -41,8 +41,8 @@ DECISION: organize Ichnos as a **deterministic local investigation kernel** surr
 
 ### Remaining layers
 
-- REMAINING: typed cross-source facts/evidence graph; current `facts.py` only relates processes.
-- REMAINING: event deduplication/burst grouping and additional query indexes/pivots, guided by profiling and provenance needs.
+- PARTIAL (Phase 2C): typed cross-source facts and exact burst grouping retain contributing event IDs and state uncertainty. Broad entity resolution across source-specific identifiers remains unimplemented.
+- PARTIAL (Phase 2C): source/file/process/PID/user query pivots are implemented; the `(user, timestamp)` and `(pid, timestamp)` indexes are supported by synthetic profiling. Other index candidates were not added. Representative-host profiling and more provenance-aware pivot behavior remain.
 - REMAINING: representative-host validation of Windows channel, audit-policy, retention-query and Sysmon rule-summary behavior; source configuration and permissions can still make coverage unknown or partial.
 - REMAINING: historical/offline artifact collectors and richer targeted file metadata.
 - PLANNED: optional AI only after deterministic scenario baselines; L3 responder last, disabled by default and reversible where possible.
@@ -146,9 +146,9 @@ VERIFIED (code: `src/ichnos/findings/models.py`, `engine.py`, `rules.py`, `rende
 
 ### Current rules and remaining work
 
-VERIFIED: current deterministic rules check Defender detections/actions, download provenance, Defender setting changes, persistence writes, log clears, recorder gaps, process/network activity, system changes (including selected Security/System service/task events) and targeted-analysis results. The baseline has two documented lab entries, and three scenario answer keys are scored.
+VERIFIED: current deterministic rules check Defender detections/actions, download provenance, Defender setting changes, persistence writes, log clears, recorder gaps, process/network activity, system changes (including selected Security/System service/task events), targeted-analysis results, PowerShell 4104 script-block records and selected account changes. A local Defender setting-change burst is context only, not a benign verdict. Scenario keys include explicit negative expectations and four optional Sysmon/history combinations are fixture-scored. See [status.md](status.md) and [phase2c-query-profile.md](phase2c-query-profile.md).
 
-REMAINING: broaden scenario coverage and baseline provenance; add rules for LOLBins/encoded scripts, unsigned or newly downloaded executables in user-writable locations, injection/credential access, and authentication/account anomalies. The forbidden-text guard covers selected report surfaces only.
+REMAINING: broaden scenario diversity and baseline evidence; add LOLBin/encoded-script classification, unsigned or newly downloaded executables in user-writable locations, injection/credential access, and authentication/account anomaly detections only after their required telemetry and criteria are defined. The new PowerShell/account rules report source records without classifying content or treating every change as anomalous. The forbidden-text guard covers selected report surfaces only.
 
 ### Optional AI (later)
 
@@ -261,9 +261,11 @@ Implemented: Ichnos offline bundle v1 copies source files without overwriting th
 
 Remaining: browser visits and Firefox/Edge/other Chromium-family compatibility; full Prefetch parsing; LNK/Jump Lists, WMI subscriptions, BITS, Shimcache/Amcache; EVTX and `.pcap` import; PDF/Exif metadata; optional external hash lookup pending explicit-consent design and provider privacy/license review. Browser databases with unsupported schemas, corruption, or inconsistent WAL sidecars are rejected. No live/privileged collection or network lookup is implemented.
 
-### Phase 2C — Deterministic pivots and behavior (proposed)
+### Phase 2C — Deterministic pivots and behavior (implemented foundation; further validation remains)
 
-Profile before adding indexes; implement provenance-preserving deduplication; evolve `facts.py` into typed cross-source relations with uncertainty; expand the documented baseline; add behavior rules only where required telemetry exists; extend scenario keys and measure answers with and without Sysmon.
+Implemented: synthetic profile evidence and supported user/PID indexes; exact source/user/PID pivots plus source-filtered file/process/program/destination pivots; process-GUID precedence and conservative PID collision handling; typed file/process/endpoint/account/persistence relations with event provenance and explicit uncertainty; exact semantic burst grouping that retains event IDs; source-coverage-aware PowerShell 4104 and account-change rules; baseline provenance/dates/benign alternatives plus non-suppressing burst context; scenario negative assertions and fixture measurements with and without Sysmon and copied Chromium history.
+
+Remaining: representative-host query profiling and broader scenario fixtures; validated cross-source identity mapping beyond normalized GUIDs; carefully evidenced rules for encoded scripts, account/login anomalies, and file trust or injection behaviors. The local lab/context baseline must not be treated as a general Windows noise model.
 
 ### Phase 3 — Optional AI and response surface (proposed)
 
@@ -291,7 +293,7 @@ Documentation scope: `docs/status.md` records implementation, this file is the m
 
 ### Built vs. remaining gaps (synced with code)
 
-- IMPLEMENTED: Zone.Identifier download-tag scan (`src/ichnos/collectors/download_tags.py`, `scan_download_tags`), Sysmon IDs 4 & 5 (`src/ichnos/collectors/sysmon.py`), Security/System log-clear collectors 1102 & 104 (`src/ichnos/collectors/winlog.py`), services & scheduled tasks collectors (`src/ichnos/collectors/services.py`, `src/ichnos/collectors/scheduled_tasks.py`), opt-in Security 5156/5154 Filtering Platform collector (`src/ichnos/collectors/wfp.py`), extended query/tool pivots (`events_for_file`, `events_for_program`, `events_for_destination`), coverage service with config-hash drift & collection-run tracking (`src/ichnos/coverage.py`, `src/ichnos/ingest.py`), deterministic findings engine (A–D rules + Step E disclosure + integrity check), baseline, scenario answer-key evaluation (`src/ichnos/findings/scenarios.py`, `docs/scenarios/`), SHA-256 event & audit hash chains + tamper scenario (`src/ichnos/integrity.py`, `tests/test_integrity_tamper.py`), L0/L1/L2 tool registry + audit log (`src/ichnos/tools/`, `src/ichnos/targeted.py`), and opt-in `psutil` + startup live snapshot (`src/ichnos/live.py`, `ichnos snapshot`).
+- IMPLEMENTED: Zone.Identifier download-tag scan (`src/ichnos/collectors/download_tags.py`, `scan_download_tags`), Sysmon IDs 4 & 5 (`src/ichnos/collectors/sysmon.py`), Security/System log-clear collectors 1102 & 104 (`src/ichnos/collectors/winlog.py`), services & scheduled tasks collectors (`src/ichnos/collectors/services.py`, `src/ichnos/collectors/scheduled_tasks.py`), opt-in Security 5156/5154 Filtering Platform collector (`src/ichnos/collectors/wfp.py`), source/file/process/PID/user query pivots, coverage-aware deterministic findings (including account/PowerShell source records), provenance-preserving typed evidence facts and burst groups (`src/ichnos/findings/facts.py`), provenance-backed baseline and scenario answer-key evaluation (`src/ichnos/findings/`, `docs/scenarios/`), SHA-256 event & audit hash chains + tamper scenario (`src/ichnos/integrity.py`, `tests/test_integrity_tamper.py`), L0/L1/L2 tool registry + audit log (`src/ichnos/tools/`, `src/ichnos/targeted.py`), and opt-in `psutil` + startup live snapshot (`src/ichnos/live.py`, `ichnos snapshot`).
 - IMPLEMENTED: Phase 2A selected telemetry, event-specific categories, bounded raw evidence, retained-log/policy coverage metadata, Sysmon ID 2/14 mappings, and tests are present. Phase 2B has a partial offline foundation; broad artifact parsing and external lookup remain incomplete. Phase 2C and Phase 3 remain proposals. See [status.md](status.md) and [forensic-gap-analysis.md](forensic-gap-analysis.md).
 - VERIFIED (code: `src/ichnos/playbooks/detection.py`): browser network reporting groups by program filename and time, and states that it does not attribute a connection to an exact process instance or reveal the queried name.
 - Browser-history parsers remain in Phase 2 as optional plugins, in line with the system-first decision.

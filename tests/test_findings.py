@@ -213,9 +213,9 @@ def test_download_source_rule_matches_detection_url_and_download_tag_filename() 
 
 def test_threat_setting_rule_finds_matching_threat_id_only() -> None:
     detection = detection_event()
-    changed = event("setting", "defender", "defender_config_change", 20,
+    changed = event("setting", "defender", "defender_config_change", 20, source_event_id=5007,
                     details={"setting": r"ThreatIDDefaultAction\42"})
-    unrelated = event("other-setting", "defender", "defender_config_change", 30,
+    unrelated = event("other-setting", "defender", "defender_config_change", 30, source_event_id=5007,
                       details={"setting": r"ThreatIDDefaultAction\99"})
     store, query = fixture_query([detection, changed, unrelated])
     try:
@@ -411,14 +411,28 @@ def test_renderer_authored_text_has_no_forbidden_words_and_never_prints_raw_xml(
                  details={"DestinationIp": "203.0.113.9", "DestinationPort": "443"})
     file_ev = event("file-c", "sysmon", "file_create", 5, image=r"C:\Tools\tool.exe", process_guid="g1",
                     details={"TargetFilename": r"C:\Tools\dropped.dll"})
-    setting = event("setting", "defender", "defender_config_change", 6,
+    setting = event("setting", "defender", "defender_config_change", 6, source_event_id=5007,
                     details={"setting": r"ThreatIDDefaultAction\42"})
     tag = event("tag", "zone_identifier", "download_tag", 7,
                 details={"target_file": r"C:\Users\test\Downloads\file.zip", "host_url": "https://example.org/file.zip"})
+    script = event(
+        "script-block", "powershell_operational", "powershell_script_block", 7,
+        source_event_id=4104,
+        details={"script_text_length": "38", "path": r"C:\Users\test\script.ps1"},
+        raw="<Event>script content</Event>",
+    )
+    account = event(
+        "account-change", "windows_security", "security_account_create", 7,
+        source_event_id=4720, user="new-user",
+        details={"targetusername": "new-user", "subjectusername": "administrator"},
+    )
     tool_ev = event("tool-1", "targeted_analysis", "tool_analysis", 8, source_event_id=0,
                     image=r"C:\Users\test\Downloads\file.zip",
                     details={"tool_name": "signature_check", "file_name": "file.zip", "input_hash": "a" * 64, "signature_status": "Valid"})
-    store, query = fixture_query([detection, action, process, reg, clear, net, conn, file_ev, setting, tag, tool_ev])
+    store, query = fixture_query([
+        detection, action, process, reg, clear, net, conn, file_ev, setting, tag,
+        script, account, tool_ev,
+    ])
     try:
         result = run_investigation(query, detection_anchor(detection))
         rendered = render_investigation(result).casefold()
@@ -427,6 +441,14 @@ def test_renderer_authored_text_has_no_forbidden_words_and_never_prints_raw_xml(
     assert_no_forbidden_words(rendered)
     assert "<event" not in rendered
     assert all(finding.evidence and all(finding.evidence) for finding in result.findings)
+    assert all(
+        finding.required_sources
+        and finding.benign_alternatives
+        and finding.strength in {"weak", "strong"}
+        and finding.needed_followup
+        and finding.routine_note
+        for finding in result.findings
+    )
     expected_rules = {rule.__name__ for rule in RULES if rule.__name__ != "browser_history_downloads"}
     assert {finding.rule_id for finding in result.findings} == expected_rules
     assert _OUTCOME_TEXT["nothing_found_with_coverage"] == (

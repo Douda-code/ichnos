@@ -10,7 +10,7 @@ This is a code-grounded gap assessment of the local source tree, reconciled with
 - VERIFIED (code: `src/ichnos/offline_bundle.py`, `offline_ingest.py`, `chromium_history.py`): offline bundle v1 records copied-file SHA-256 hashes and provenance, verifies the inventory before import, and emits normalized Chromium download events from supported copied History databases. URL credentials/query/fragment, visit URLs, page titles and full download paths are excluded. Imported records have artifact hash/path, parser version and bundle identity.
 - VERIFIED (code: `src/ichnos/file_metadata.py`, `disk_artifacts.py`): the audited L2 `file_metadata` tool parses bounded PE headers and OOXML core/app properties locally; author values are represented only as presence flags. Prefetch support validates selected raw header versions and explicitly does not parse body structures or execution times.
 - VERIFIED (code: `src/ichnos/coverage.py`, `src/ichnos/ingest.py`, `src/ichnos/store/sqlite_store.py`): collection runs persist the oldest retained record per supported event-log channel when queryable, explicit unknown/empty/error results, observed record bounds, event-limit state, policy state and Sysmon rule-group mappings. Config identity/hash, mapped event IDs and actual observations are separate evidence; unknown or filtered policy does not imply coverage.
-- VERIFIED (code: `src/ichnos/findings/`): deterministic findings, coverage caveats, baseline entries and scenario scoring exist. `facts.py` only supplies a related-process helper; there is no typed cross-source graph. Indexes cover timestamp, process GUID, parent GUID, category and chain sequence, but not source/image/hash/PID/user; user and PID-near pivots are absent. Duplicate/burst collapsing is absent.
+- VERIFIED (code: `src/ichnos/findings/`): deterministic findings, coverage caveats, typed evidence facts, provenance-preserving burst grouping, baseline entries and scenario scoring exist. Facts relate files, processes, endpoints, accounts and persistence objects but do not perform broad entity resolution. Query includes exact source/file/process/PID/user pivots; `(pid, timestamp)` and `(user, timestamp)` indexes were added after synthetic profile comparisons. No source or file index was added. See `docs/phase2c-query-profile.md` for measurements and limitations.
 - VERIFIED (latest local test run): see `docs/status.md` for the current focused and full-suite result.
 
 ## Gaps and impact
@@ -30,8 +30,8 @@ This is a code-grounded gap assessment of the local source tree, reconciled with
 
 ### Entity resolution and behavioral analysis
 
-- Current findings use bounded query pivots and a small baseline; they do not join file, process, network, Defender, download-tag and future artifact entities in a typed graph.
-- There is no event deduplication or burst grouping in the evidence/findings path. Any future collapsing should retain every provenance event ID.
+- Typed relations now connect normalized file/process/endpoint/account/persistence evidence conservatively and retain source event IDs plus uncertainty notes. They do not resolve identities from PID alone or merge source-specific IDs without an explicit join key; Defender, downloaded files and future artifact entities are not broadly joined.
+- Exact semantic bursts may be grouped in selected findings and counts. Every contributing event ID remains in the finding evidence; grouping does not delete, rewrite or deduplicate stored events.
 - Existing rules cover several A–D checks, including persistence writes, process/network activity, source context, log-clears, recorder gaps, and selected event-based service/task creation. Gaps remain for LOLBin/encoded-script behavior, unsigned or newly downloaded user-writable executables, injection/credential access, and authentication/account anomaly detections; some require telemetry not yet collected.
 - The two-entry baseline is not evidence for a broad Windows publisher/noise model. Proposed additions need documented provenance and dates and must not silently suppress events.
 
@@ -53,12 +53,14 @@ The sequence below is the single roadmap; `plan.md` is the master schedule. Prop
 3. Fixture-tested local file metadata supports bounded PE headers and OOXML properties; document authors are reduced to boolean presence flags. Prefetch parsing is explicitly header-only for recognized raw, uncompressed headers.
 4. Still unsupported: browser visits and unverified browser-family formats; Prefetch bodies, LNK/Jump Lists, WMI subscriptions, BITS, Shimcache/Amcache, EVTX, packet captures, PDF/Exif, and external hash lookup. External lookup remains deferred until consent, audit, output and provider privacy/license review can be met.
 
-### Phase 2C — Improve deterministic pivots and findings
+### Phase 2C — Improve deterministic pivots and findings (implemented foundation)
 
-1. Profile actual query workloads before adding indexes; add user/PID-near pivots only where source fields and time semantics support them.
-2. Introduce provenance-preserving duplicate/burst grouping and validate that counts, findings and raw event references remain explainable.
-3. Extend `facts.py` toward typed file/process/endpoint/account/persistence relations with source event IDs and explicit uncertainty; reconcile conflicting or missing identities rather than guessing.
-4. Expand the data-driven baseline and add rules for identified behavioral gaps, with benign alternatives, required coverage and scenario answer keys. Expand rules only after required telemetry is available.
+1. Added exact source/file/process/PID/user pivots with half-open UTC windows and source filters. Synthetic profile results support composite user/PID indexes for broader windows; narrow PID-near timing gains were marginal, source-index gains modest, and file pivots retain their existing mixed-field matching semantics.
+2. Added exact semantic burst grouping for selected findings/counts and tests that verify every grouped event ID remains cited.
+3. Added conservative typed file/process/endpoint/account/persistence relations with provenance and explicit uncertainty; PID-only and missing process identities remain unresolved.
+4. Added provenance/date-backed baseline context and coverage-aware PowerShell/account change reporting. Scenario scoring supports forbidden rule/evidence expectations and four fixture comparisons with optional Sysmon and Chromium history.
+
+Remaining: representative Windows-host profile data, broader scenario diversity, and stronger identity resolution only when evidence fields establish it. Encoded-script, login-anomaly, file-trust and injection rules remain unsupported because useful criteria/telemetry have not been validated.
 
 ### Phase 3 — Optional AI and response surface
 

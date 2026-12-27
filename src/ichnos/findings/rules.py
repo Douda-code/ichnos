@@ -6,8 +6,8 @@ from typing import Callable, TypeAlias
 from urllib.parse import urlsplit
 
 from ichnos.coverage import CoverageReport
-from ichnos.findings.baseline import is_routine
-from ichnos.findings.facts import related_processes
+from ichnos.findings.baseline import burst_context, is_routine
+from ichnos.findings.facts import group_event_bursts, related_processes
 from ichnos.findings.models import (
     Anchor,
     CheckRecord,
@@ -87,7 +87,9 @@ def _finding(
         required_sources=required,
         coverage_status=status,
         needed_followup=bound_text(followup),
-        routine_note=bound_text(routine_note) if routine_note else None,
+        routine_note=bound_text(routine_note or (
+            "Routine user, installer, update, or administrative activity can produce similar records."
+        )),
     )
 
 
@@ -306,36 +308,153 @@ def threat_setting_changed(query: Query, anchor: Anchor, coverage: CoverageRepor
     required = ("defender",)
     detections = [anchor.event] if anchor.kind == "detection" and anchor.event else []
     if not detections:
-        detections = query.events_in_window(anchor.start, anchor.end, category="defender_detection")
+        detections = [
+            event for event in query.events_for_source("defender", anchor.start, anchor.end)
+            if event.category == "defender_detection"
+        ]
     findings: list[Finding] = []
     for detection in detections:
         threat_id = detection.details.get("threat_id")
         if not threat_id:
             continue
-        settings = query.events_in_window(
-            detection.timestamp,
-            detection.timestamp + timedelta(minutes=10),
-            category="defender_config_change",
-        )
+        settings = [
+            event for event in query.events_for_source(
+                "defender",
+                detection.timestamp,
+                detection.timestamp + timedelta(minutes=10),
+            )
+            if event.category == "defender_config_change" and event.source_event_id == 5007
+        ]
         matches = [
             event for event in settings
             if "ThreatIDDefaultAction" in (event.details.get("setting") or "")
             and threat_id.casefold() in (event.details.get("setting") or "").casefold()
         ]
-        for event in matches:
+        for group in group_event_bursts(matches):
+            event = group.first_seen
+            nearby = [
+                candidate
+                for candidate in query.events_for_source(
+                    "defender",
+                    group.last_seen.timestamp - timedelta(seconds=1),
+                    group.last_seen.timestamp + timedelta(microseconds=1),
+                )
+                if candidate.category == "defender_config_change" and candidate.source_event_id == 5007
+            ]
+            context = burst_context(nearby)
+            context_ids: tuple[str, ...] = ()
+            routine_note = None
+            if context is not None:
+                entry, context_ids = context
+                routine_note = (
+                    "This context does not establish that the change was benign. "
+                    f"Matches a documented high-rate context: {entry.reason} "
+                    f"(source: {entry.source}; observed {entry.added}). "
+                    f"Benign alternatives: {'; '.join(entry.benign_alternatives)}"
+                )
             findings.append(
                 _finding(
                     "threat_setting_changed",
                     "A Defender setting for this threat changed; the record names no user or process.",
-                    (event.event_id, detection.event_id),
+                    tuple(dict.fromkeys((*group.event_ids, detection.event_id, *context_ids))),
                     "weak",
                     ("A person using the Windows Security interface produces the same record.",),
                     required,
                     _coverage_status(coverage, required),
                     "Ask the user whether they chose to allow it.",
+                    routine_note,
                 )
             )
     return _result("threat_setting_changed", "Checked Defender setting records after the first detection.", findings, coverage, required)
+
+
+def powershell_script_blocks(query: Query, anchor: Anchor, coverage: CoverageReport) -> RuleResult:
+    required = ("powershell_operational",)
+    events = [
+        event for event in query.events_for_source(
+            "powershell_operational", anchor.start, anchor.end,
+        )
+        if event.category == "powershell_script_block" and event.source_event_id == 4104
+    ]
+    findings: list[Finding] = []
+    for group in group_event_bursts(events):
+        event = group.first_seen
+        script_path = event.details.get("path")
+        script_name = PureWindowsPath(script_path).name if isinstance(script_path, str) else ""
+        length = event.details.get("script_text_length")
+        label = f" for {bound_text(script_name)}" if script_name else ""
+        length_note = f" ({bound_text(str(length))} characters)" if length else ""
+        findings.append(
+            _finding(
+                "powershell_script_blocks",
+                f"PowerShell recorded a script block{label}{length_note}; this rule does not classify its contents.",
+                group.event_ids,
+                "weak",
+                (
+                    "Interactive administration, software installation, and scheduled automation can generate script blocks.",
+                ),
+                required,
+                _coverage_status(coverage, required),
+                "Review the bounded script-block evidence and its process context locally.",
+                "A recorded script block is not, by itself, evidence of unusual or harmful behavior.",
+            )
+        )
+    return _result(
+        "powershell_script_blocks",
+        "Checked bounded PowerShell 4104 script-block records; content is not classified by this rule.",
+        findings,
+        coverage,
+        required,
+    )
+
+
+def account_changes(query: Query, anchor: Anchor, coverage: CoverageReport) -> RuleResult:
+    required = ("windows_security",)
+    categories = {
+        "security_account_create": (4720, "account creation"),
+        "security_group_member_add": (4732, "group membership addition"),
+    }
+    events = [
+        event
+        for event in query.events_for_source("windows_security", anchor.start, anchor.end)
+        if event.category in categories
+        and event.source_event_id == categories[event.category][0]
+    ]
+    findings: list[Finding] = []
+    for group in group_event_bursts(events):
+        event = group.first_seen
+        category = categories.get(event.category, (event.source_event_id, "account change"))[1]
+        target = (
+            event.details.get("targetusername")
+            or event.details.get("membername")
+            or event.user
+            or "an unnamed account"
+        )
+        domain = event.details.get("targetdomainname")
+        account = f"{domain}\\{target}" if domain and domain != "-" else str(target)
+        count_note = f" across {group.count} records" if group.count > 1 else ""
+        findings.append(
+            _finding(
+                "account_changes",
+                f"Windows recorded {category}{count_note} for {bound_text(account)}; the normalized user field is not assumed to identify the actor.",
+                group.event_ids,
+                "weak",
+                (
+                    "Approved account provisioning or group maintenance can produce the same records.",
+                ),
+                required,
+                _coverage_status(coverage, required),
+                "Confirm the initiating account, target SID, group, and change authorization in the original event.",
+                "Routine administration and user onboarding can create accounts or change group membership.",
+            )
+        )
+    return _result(
+        "account_changes",
+        "Checked selected Windows Security account-creation and group-membership records.",
+        findings,
+        coverage,
+        required,
+    )
 
 
 def persistence_writes(query: Query, anchor: Anchor, coverage: CoverageReport) -> RuleResult:
@@ -361,14 +480,20 @@ def persistence_writes(query: Query, anchor: Anchor, coverage: CoverageReport) -
         raw_image = normalize_image(event.image) or normalize_image(related[0].image) or "unknown program"
         image_name = raw_image.replace("/", "\\").rsplit("\\", 1)[-1]
         target = event.details.get("target_object") or "(unknown target)"
-        note = f"Matches routine activity: {routine.reason} (source: {routine.source})" if routine else None
+        note = (
+            f"Matches routine activity: {routine.reason} "
+            f"(source: {routine.source}; observed {routine.added}). "
+            f"Benign alternatives include: {'; '.join(routine.benign_alternatives)}"
+            if routine
+            else None
+        )
         findings.append(
             _finding(
                 "persistence_writes",
                 f"Process {image_name} wrote the autostart-related key {target}",
                 tuple(item.event_id for item in group),
                 "weak" if routine else "strong",
-                (),
+                ("Installers, software updates, and user-selected startup settings can write autostart keys.",),
                 required,
                 _coverage_status(coverage, required),
                 "Check the value and whether the program still exists.",
@@ -427,7 +552,7 @@ def recorder_gaps(query: Query, anchor: Anchor, coverage: CoverageReport) -> Rul
                 f"The recorder was interrupted at {time_text}: {reason}",
                 (event.event_id,),
                 "weak",
-                (),
+                ("Service restarts, administrator actions, and system load can explain a recorder interruption or queue drop.",),
                 required,
                 "partial",
                 "Treat 'nothing found' for this period as unconfirmed.",
@@ -459,7 +584,10 @@ def process_activity(query: Query, anchor: Anchor, coverage: CoverageReport) -> 
                 labels.append(name)
             routine = is_routine(proc)
             if routine is not None:
-                routine_matches.append(f"{routine.reason} (source: {routine.source})")
+                routine_matches.append(
+                    f"{routine.reason} (source: {routine.source}; observed {routine.added}). "
+                    f"Benign alternatives include: {'; '.join(routine.benign_alternatives)}"
+                )
         extra = (
             " No termination event was recorded for at least one process (it may still be running or termination was not logged)."
             if missing_termination
@@ -546,16 +674,26 @@ def network_activity(query: Query, anchor: Anchor, coverage: CoverageReport) -> 
                 matched.setdefault(event.event_id, event)
                 attribution.setdefault(event.event_id, "time window only")
 
-    events = sorted(matched.values(), key=lambda ev: (ev.timestamp, ev.event_id))[:15]
+    groups = group_event_bursts(
+        sorted(matched.values(), key=lambda ev: (ev.timestamp, ev.event_id)),
+        window_seconds=1.0,
+    )[:15]
     findings: list[Finding] = []
-    if events:
+    if groups:
+        events_by_id = {event.event_id: event for event in matched.values()}
         destinations: list[str] = []
         has_wfp = False
         attribution_counts: dict[str, int] = {}
-        for ev in events:
+        evidence: list[str] = []
+        for group in groups:
+            ev = group.first_seen
+            evidence.extend(group.event_ids)
             mode = attribution.get(ev.event_id, "time window only")
             attribution_counts[mode] = attribution_counts.get(mode, 0) + 1
-            if ev.category in {"wfp_connection", "wfp_listen"}:
+            if any(
+                events_by_id[event_id].category in {"wfp_connection", "wfp_listen"}
+                for event_id in group.event_ids
+            ):
                 has_wfp = True
             dest = (
                 ev.details.get("DestinationHostname")
@@ -581,8 +719,10 @@ def network_activity(query: Query, anchor: Anchor, coverage: CoverageReport) -> 
         findings.append(
             _finding(
                 "network_activity",
-                f"Recorded network or DNS activity involving {dest_text}. Attribution: {attribution_text}. Destination hostnames can be reverse lookups.{wfp_note}",
-                tuple(ev.event_id for ev in events),
+                f"Recorded network or DNS activity involving {dest_text}. Attribution: {attribution_text}.{wfp_note} "
+                "Destination hostnames can be reverse lookups. Counts group exact records within 1.0-second bursts; "
+                f"all {len(evidence)} event references are retained.",
+                tuple(dict.fromkeys(evidence)),
                 "weak",
                 ("Browsers, updaters, and background services contact servers routinely.",),
                 required,
@@ -761,5 +901,7 @@ RULES: list[Rule] = [
     network_activity,
     system_changes,
     targeted_analysis_results,
+    powershell_script_blocks,
+    account_changes,
     browser_history_downloads,
 ]

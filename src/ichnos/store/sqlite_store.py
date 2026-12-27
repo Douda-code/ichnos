@@ -60,6 +60,8 @@ CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
 CREATE INDEX IF NOT EXISTS idx_events_process_guid ON events(process_guid);
 CREATE INDEX IF NOT EXISTS idx_events_parent_guid ON events(parent_guid);
 CREATE INDEX IF NOT EXISTS idx_events_category ON events(category);
+CREATE INDEX IF NOT EXISTS idx_events_pid_timestamp ON events(pid, timestamp);
+CREATE INDEX IF NOT EXISTS idx_events_user_timestamp ON events(user, timestamp);
 CREATE TABLE IF NOT EXISTS collection_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     collected_at TEXT NOT NULL,
@@ -238,6 +240,32 @@ class SQLiteStore:
         rows = self._conn.execute(
             _SELECT + " WHERE process_guid = ? ORDER BY timestamp ASC",
             (process_guid,),
+        ).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    def events_for_pid(self, pid: int, start: datetime, end: datetime) -> list[Event]:
+        _require_utc_window(start)
+        _require_utc_window(end)
+        if end <= start:
+            return []
+        rows = self._conn.execute(
+            _SELECT
+            + " WHERE pid = ? AND timestamp >= ? AND timestamp < ?"
+            + " ORDER BY timestamp ASC, event_id ASC",
+            (pid, _serialize_ts(start), _serialize_ts(end)),
+        ).fetchall()
+        return [self._row_to_event(r) for r in rows]
+
+    def events_for_user(self, user: str, start: datetime, end: datetime) -> list[Event]:
+        _require_utc_window(start)
+        _require_utc_window(end)
+        if end <= start:
+            return []
+        rows = self._conn.execute(
+            _SELECT
+            + " WHERE user = ? AND timestamp >= ? AND timestamp < ?"
+            + " ORDER BY timestamp ASC, event_id ASC",
+            (user, _serialize_ts(start), _serialize_ts(end)),
         ).fetchall()
         return [self._row_to_event(r) for r in rows]
 

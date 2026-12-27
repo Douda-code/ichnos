@@ -38,11 +38,74 @@ class Query:
     ) -> list[Event]:
         return self._store.events_in_window(start, end, category)
 
-    def events_for_process(self, process_guid: str) -> list[Event]:
-        return self._store.events_for_process(process_guid)
+    def events_for_process(
+        self,
+        process_guid: str,
+        *,
+        source: str | None = None,
+    ) -> list[Event]:
+        """Pivot by exact process-instance GUID, optionally restricted to one source."""
+        events = self._store.events_for_process(process_guid)
+        return [event for event in events if source is None or event.source == source]
 
-    def events_for_source(self, source: str) -> list[Event]:
-        return self._store.events_for_source(source)
+    def events_for_source(
+        self,
+        source: str,
+        start: datetime | None = None,
+        end: datetime | None = None,
+    ) -> list[Event]:
+        """Pivot by exact source name, optionally restricted to a [start, end) window."""
+        if start is None and end is None:
+            return self._store.events_for_source(source)
+        candidates = self._window_or_all(start, end)
+        return [event for event in candidates if event.source == source]
+
+    def events_for_pid(
+        self,
+        pid: int,
+        start: datetime,
+        end: datetime,
+        *,
+        source: str | None = None,
+    ) -> list[Event]:
+        """Pivot by PID in a [start, end) window; PID is not process-instance identity."""
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid < 0:
+            raise ValueError("pid must be a non-negative integer")
+        events = self._store.events_for_pid(pid, start, end)
+        return [event for event in events if source is None or event.source == source]
+
+    def events_for_pid_near(
+        self,
+        pid: int,
+        timestamp: datetime,
+        *,
+        window_seconds: float = 120.0,
+        source: str | None = None,
+    ) -> list[Event]:
+        """Return PID matches in [timestamp-window, timestamp+window), not an identity join."""
+        if window_seconds <= 0:
+            raise ValueError("window_seconds must be positive")
+        window = timedelta(seconds=window_seconds)
+        return self.events_for_pid(
+            pid,
+            timestamp - window,
+            timestamp + window,
+            source=source,
+        )
+
+    def events_for_user(
+        self,
+        user: str,
+        start: datetime,
+        end: datetime,
+        *,
+        source: str | None = None,
+    ) -> list[Event]:
+        """Pivot by the exact normalized user field in a [start, end) window."""
+        if not user.strip():
+            raise ValueError("user must not be blank")
+        events = self._store.events_for_user(user, start, end)
+        return [event for event in events if source is None or event.source == source]
 
     def event_time_bounds(self, source: str | None = None) -> tuple[datetime | None, datetime | None]:
         """Return the oldest and newest stored event times for one source or all events."""
@@ -85,6 +148,7 @@ class Query:
         file_hash: str | None = None,
         start: datetime | None = None,
         end: datetime | None = None,
+        source: str | None = None,
     ) -> list[Event]:
         """Pivot to stored events referencing the same file path/name or file hash."""
         clean_path = (path or "").strip()
@@ -100,6 +164,8 @@ class Query:
 
         matches: list[Event] = []
         for event in candidates:
+            if source is not None and event.source != source:
+                continue
             if clean_hash and _event_matches_hash(event, clean_hash):
                 matches.append(event)
                 continue
@@ -119,6 +185,7 @@ class Query:
         end: datetime,
         *,
         categories: tuple[str, ...] | None = None,
+        source: str | None = None,
     ) -> list[Event]:
         """Pivot by normalized program filename within a time window (weaker than process_guid)."""
         normalized = normalize_image(program)
@@ -128,6 +195,8 @@ class Query:
         allowed = set(categories) if categories is not None else None
         matches: list[Event] = []
         for event in self.events_in_window(start, end):
+            if source is not None and event.source != source:
+                continue
             if allowed is not None and event.category not in allowed:
                 continue
             event_image = normalize_image(event.image)
@@ -142,6 +211,7 @@ class Query:
         port: int | str | None = None,
         start: datetime,
         end: datetime,
+        source: str | None = None,
     ) -> list[Event]:
         """Pivot to network, DNS, or WFP events matching a destination address/host or port."""
         dest_cf = (destination or "").strip().casefold()
@@ -152,6 +222,8 @@ class Query:
         network_categories = {"network_connect", "dns_query", "wfp_connection", "wfp_listen"}
         matches: list[Event] = []
         for event in self.events_in_window(start, end):
+            if source is not None and event.source != source:
+                continue
             if event.category not in network_categories:
                 continue
             if dest_cf and not _event_matches_destination(event, dest_cf):
@@ -219,20 +291,19 @@ class Query:
 
         window_start = clear_event.timestamp - timedelta(seconds=before_seconds)
         window_end = clear_event.timestamp + timedelta(microseconds=1)
-        candidates = self.events_in_window(
-            window_start,
-            window_end,
-            category="process_create",
-        )
-        matches = [
-            event
-            for event in candidates
-            if event.pid == client_pid
-            and window_start <= event.timestamp <= clear_event.timestamp
-        ]
+        candidates = self.events_for_pid(client_pid, window_start, window_end)
+        matches = [event for event in candidates if event.category == "process_create"]
         if not matches:
             return None
-        return max(matches, key=lambda event: (event.timestamp, event.event_id))
+        latest_timestamp = max(event.timestamp for event in matches)
+        latest = [event for event in matches if event.timestamp == latest_timestamp]
+        identities = {
+            event.process_guid.casefold() if event.process_guid else f"event:{event.event_id}"
+            for event in latest
+        }
+        if len(identities) > 1:
+            return None
+        return min(latest, key=lambda event: event.event_id)
 
     def ancestors(self, process_guid: str, max_depth: int = 20) -> list[Event]:
         seen: set[str] = {process_guid}

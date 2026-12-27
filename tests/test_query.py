@@ -259,3 +259,84 @@ def test_events_for_file_program_and_destination_pivots() -> None:
             query.events_for_file()
         with pytest.raises(ValueError):
             query.events_for_destination(start=_ts(0), end=_ts(10))
+
+
+def test_source_file_process_pid_and_user_pivots_preserve_source_and_window_semantics() -> None:
+    first = _pc("first", "{shared}", _ts(0), pid=4242, user="Alice")
+    second = Event(
+        event_id="second",
+        timestamp=_ts(1),
+        host="h",
+        source="windows_security",
+        source_event_id=4688,
+        category="security_process_create",
+        pid=4242,
+        user="Alice",
+        image=r"C:\Tools\tool.exe",
+    )
+    boundary = Event(
+        event_id="boundary",
+        timestamp=_ts(2),
+        host="h",
+        source="sysmon",
+        source_event_id=3,
+        category="network_connect",
+        pid=4242,
+        user="alice",
+        image=r"C:\Tools\tool.exe",
+    )
+    with SQLiteStore() as store:
+        store.add_many([first, second, boundary])
+        query = Query(store)
+        assert [event.event_id for event in query.events_for_source("sysmon", _ts(0), _ts(2))] == [
+            "first",
+        ]
+        assert [event.event_id for event in query.events_for_process("{shared}", source="sysmon")] == [
+            "first",
+        ]
+        assert [event.event_id for event in query.events_for_pid(4242, _ts(0), _ts(2))] == [
+            "first",
+            "second",
+        ]
+        assert [event.event_id for event in query.events_for_pid(
+            4242, _ts(0), _ts(2), source="windows_security",
+        )] == ["second"]
+        assert [event.event_id for event in query.events_for_pid_near(
+            4242, _ts(1), window_seconds=0.000001,
+        )] == ["first", "second"]
+        assert [event.event_id for event in query.events_for_user("Alice", _ts(0), _ts(2))] == [
+            "first",
+            "second",
+        ]
+        assert query.events_for_user("alice", _ts(0), _ts(2)) == []
+        assert query.events_for_user("alice", _ts(0), _ts(3)) == [boundary]
+        assert [event.event_id for event in query.events_for_file(
+            path="tool.exe", start=_ts(0), end=_ts(2), source="windows_security",
+        )] == ["second"]
+        assert [event.event_id for event in query.events_for_program(
+            "tool.exe", _ts(0), _ts(3), source="windows_security",
+        )] == ["second"]
+
+        with pytest.raises(ValueError, match="pid"):
+            query.events_for_pid(True, _ts(0), _ts(3))
+        with pytest.raises(ValueError, match="user"):
+            query.events_for_user("  ", _ts(0), _ts(3))
+        with pytest.raises(ValueError, match="window_seconds"):
+            query.events_for_pid_near(4242, _ts(1), window_seconds=0)
+
+
+def test_log_clear_pid_tie_with_conflicting_process_guids_is_not_attributed() -> None:
+    clear = Event(
+        event_id="clear-tie",
+        timestamp=_ts(10),
+        host="h",
+        source="windows_eventlog",
+        source_event_id=1102,
+        category="log_cleared",
+        details={"client_pid": "4242"},
+    )
+    first = _pc("first-instance", "{first}", _ts(9), pid=4242)
+    second = _pc("second-instance", "{second}", _ts(9), pid=4242)
+    with SQLiteStore() as store:
+        store.add_many([clear, first, second])
+        assert Query(store).process_for_log_clear(clear) is None
