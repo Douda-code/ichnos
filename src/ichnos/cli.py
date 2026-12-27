@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -25,6 +26,7 @@ from ichnos.playbooks.detection import (
     run_detection_playbook,
     run_detection_playbooks,
 )
+from ichnos.protocol import MAX_PROTOCOL_DAYS, PROTOCOLS, run_regular_protocol
 from ichnos.query.api import Query
 from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
@@ -44,6 +46,13 @@ def _positive_int(value: str) -> int:
         raise argparse.ArgumentTypeError("must be a positive integer") from exc
     if number < 1:
         raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def _protocol_days(value: str) -> int:
+    number = _positive_int(value)
+    if number > MAX_PROTOCOL_DAYS:
+        raise argparse.ArgumentTypeError(f"must not exceed {MAX_PROTOCOL_DAYS} days")
     return number
 
 
@@ -73,6 +82,20 @@ def _parser() -> argparse.ArgumentParser:
         "--timeline",
         action="store_true",
         help="also print the chronological timeline of recorded events",
+    )
+
+    protocol = commands.add_parser("protocol", help="run or list deterministic evidence protocols")
+    protocol_commands = protocol.add_subparsers(dest="protocol_action", required=True, parser_class=_ArgumentParser)
+    protocol_list = protocol_commands.add_parser("list", help="list protocol stages and internal subprotocols")
+    _add_common_options(protocol_list)
+    protocol_run = protocol_commands.add_parser("run", help="run a deterministic protocol on local evidence")
+    _add_common_options(protocol_run)
+    protocol_run.add_argument("name", choices=tuple(PROTOCOLS), help="registered protocol name")
+    protocol_run.add_argument(
+        "--days",
+        type=_protocol_days,
+        default=PROTOCOLS["regular"].default_days,
+        help=f"UTC lookback window in days (default: {PROTOCOLS['regular'].default_days}; maximum: {MAX_PROTOCOL_DAYS})",
     )
 
     ask = commands.add_parser(
@@ -269,6 +292,55 @@ def _run_investigate(settings: Settings, days: int, include_timeline: bool = Fal
             for line in _render_timeline_lines(timelines[index]):
                 print(line)
     return 0
+
+
+def _run_protocol_list() -> int:
+    document = {
+        "protocols": [
+            {
+                "name": spec.name,
+                "description": spec.description,
+                "default_days": spec.default_days,
+                "max_days": spec.max_days,
+                "result_schema_version": spec.result_schema_version,
+                "stages": [
+                    {
+                        "name": stage.name,
+                        "description": stage.description,
+                        "depends_on": list(stage.depends_on),
+                    }
+                    for stage in spec.stages
+                ],
+                "subprotocols": [
+                    {
+                        "name": item.name,
+                        "description": item.description,
+                        "selection": "internal deterministic evidence routing",
+                    }
+                    for item in spec.subprotocols
+                ],
+            }
+            for spec in PROTOCOLS.values()
+        ]
+    }
+    print(json.dumps(document, ensure_ascii=True, indent=2))
+    return 0
+
+
+def _run_protocol(settings: Settings, name: str, days: int) -> int:
+    if name != "regular":
+        raise ValueError(f"protocol {name!r} is not registered")
+    db_path = _prepare_database(settings)
+    with SQLiteStore(str(db_path)) as store:
+        result = run_regular_protocol(
+            store,
+            settings,
+            days=days,
+            state_path=settings.data_dir / "protocol-state.json",
+            database_identity=db_path.resolve(),
+        )
+    print(json.dumps(result.to_dict(), ensure_ascii=True, indent=2))
+    return 0 if result.integrity_ok else 1
 
 
 def _run_ask(settings: Settings, question: str, days: int, allow_ai: bool) -> int:
@@ -613,6 +685,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_report(settings, args.days)
         if args.command == "investigate":
             return _run_investigate(settings, args.days, args.timeline)
+        if args.command == "protocol":
+            if args.protocol_action == "list":
+                return _run_protocol_list()
+            if args.protocol_action == "run":
+                return _run_protocol(settings, args.name, args.days)
         if args.command == "ask":
             return _run_ask(settings, args.question, args.days, args.allow_ai)
         if args.command == "status":
