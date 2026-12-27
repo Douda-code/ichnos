@@ -7,8 +7,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Sequence
 
+from ichnos.ai import ProviderUnavailable, UnavailableProvider, ask as ask_ai, build_ai_context
 from ichnos.config import Settings, load_settings
 from ichnos.coverage import coverage_for_window
+from ichnos.findings.facts import build_evidence_facts
 from ichnos.findings.engine import run_investigation
 from ichnos.findings.models import Anchor
 from ichnos.findings.render import render_investigation
@@ -71,6 +73,20 @@ def _parser() -> argparse.ArgumentParser:
         "--timeline",
         action="store_true",
         help="also print the chronological timeline of recorded events",
+    )
+
+    ask = commands.add_parser(
+        "ask",
+        help="ask about bounded local findings (provider currently unavailable)",
+        description="Opt-in AI analysis over bounded, redacted local findings; no provider or network is configured.",
+    )
+    _add_common_options(ask)
+    ask.add_argument("question", help="question to ask about recent local findings")
+    ask.add_argument("--days", type=_positive_int, default=7, help="lookback window in days (default: 7)")
+    ask.add_argument(
+        "--allow-ai",
+        action="store_true",
+        help="explicitly opt in to provider processing (no provider is configured by default)",
     )
 
     status = commands.add_parser("status", help="summarize the local event database")
@@ -252,6 +268,38 @@ def _run_investigate(settings: Settings, days: int, include_timeline: bool = Fal
         if include_timeline:
             for line in _render_timeline_lines(timelines[index]):
                 print(line)
+    return 0
+
+
+def _run_ask(settings: Settings, question: str, days: int, allow_ai: bool) -> int:
+    if not allow_ai:
+        print("AI is opt-in; rerun with --allow-ai. No evidence was read or sent.", file=sys.stderr)
+        return 2
+    db_path = _prepare_database(settings)
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(days=days)
+    with SQLiteStore(str(db_path)) as store:
+        query = Query(store)
+        events = store.events_in_window(start, end)
+        investigation = run_investigation(
+            query,
+            Anchor(kind="window", event=None, start=start, end=end),
+        )
+        context = build_ai_context(
+            events,
+            investigation.findings,
+            build_evidence_facts(events),
+            coverage_for_window(query, start, end),
+        )
+        try:
+            answer = ask_ai(question, context, UnavailableProvider(), store)
+        except ProviderUnavailable as exc:
+            print(f"AI provider unavailable/unconfigured: {exc}", file=sys.stderr)
+            return 2
+        if not answer.verified:
+            print(answer.answer)
+            return 1
+        print(answer.answer)
     return 0
 
 
@@ -565,6 +613,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_report(settings, args.days)
         if args.command == "investigate":
             return _run_investigate(settings, args.days, args.timeline)
+        if args.command == "ask":
+            return _run_ask(settings, args.question, args.days, args.allow_ai)
         if args.command == "status":
             return _run_status(settings, getattr(args, "coverage_days", 7))
         if args.command == "tools":

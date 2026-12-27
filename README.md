@@ -49,6 +49,10 @@ ichnos collect-offline .\evidence-bundle
 
 The bundle operation never changes the copied source files and refuses to overwrite an existing output. Import verifies the manifest and every artifact before parsing. Current history support reads copied Chromium `History` databases under `browser\chromium\...`, imports download rows and URL redirect chains only, and strips URL credentials, query strings, and fragments. It does not parse visits, LNK/Jump Lists, native WMI/BITS data, or registry hives. Prefetch support currently validates only raw, uncompressed headers. PE and OOXML metadata are available through the audited, level-2 `file_metadata` tool; all parsing is local and bounded.
 
+## Optional AI foundation
+
+`ichnos ask "question" --allow-ai` is an explicit opt-in entry point. The current default provider is deliberately unavailable, so the command reports that no provider is configured and never falls back to a network service. The provider interface, bounded/redacted context builder, read-only audited tool-plan boundary, and citation verifier are available for local deterministic tests and future provider integrations. No raw XML, command lines, file paths, credentials, or provider telemetry are sent by this foundation. See [docs/status.md](docs/status.md) and [docs/threat-model.md](docs/threat-model.md).
+
 ## Notes
 
 This project uses a `src` layout, so installing the package is the recommended way to make `import ichnos` work reliably.

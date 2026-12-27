@@ -267,9 +267,11 @@ Implemented: synthetic profile evidence and supported user/PID indexes; exact so
 
 Remaining: representative-host query profiling and broader scenario fixtures; validated cross-source identity mapping beyond normalized GUIDs; carefully evidenced rules for encoded scripts, account/login anomalies, and file trust or injection behaviors. The local lab/context baseline must not be treated as a general Windows noise model.
 
-### Phase 3 — Optional AI and response surface (proposed)
+### Phase 3 — Optional AI and response surface
 
-After Phase 2 has measurable scenario coverage, evaluate optional AI over bounded findings/facts (never raw XML), with deterministic evidence-ID checks against the baseline. Later work may include `ask`/shell/UI, notify-only watch, reversible explicitly approved L3 response, encryption, native `EvtQuery`, signed packaging and installer validation. Each requires separate privacy/safety and end-to-end validation.
+**Implemented foundation:** `src/ichnos/ai.py` provides provider-neutral interfaces and a disabled default with no network path; `ichnos ask` requires `--allow-ai` and clearly reports that no provider is configured. Its fixed 12,000-character context contains only redacted finding claims, typed fact labels/relations, source coverage counts/statuses and provenance event IDs. The bounded read-only tool-plan executor permits only named L0 tools through the existing policy validator/audit runner (three steps, 8,192-character result limit). Citation verification requires every strict `[event:<id>]` citation to exist in both the sent context and local database; malformed or unsupported citations produce an explicit insufficient-evidence result. A deterministic in-process provider supports tests only.
+
+**Still deferred:** configured/live providers and their privacy/legal review, scenario-benchmarked answer quality, broader ask/shell/UI, notify-only watch, any state-changing response, encryption, native `EvtQuery`, signed packaging and installer validation. No AI component decides malicious intent or device safety. Each later capability requires separate consent, threat review and end-to-end validation.
 
 Done when: each phase's new source or capability has representative fixtures, required-coverage behavior, scenario answer keys, permission/audit coverage where applicable, and evidence-backed documentation.
 

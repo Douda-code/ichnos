@@ -20,7 +20,7 @@
 
 ## Latest local validation
 
-Latest Phase 2C validation: the full suite passed (227 tests). A wheel build from a temporary source copy succeeded with Python 3.12.10, setuptools and wheel; no repository build artifacts or dependencies were retained.
+Latest full-suite validation after the Phase 3 AI foundation: 241 tests passed, including 14 focused AI boundary tests; the previous Phase 2C baseline was 227 tests. A wheel built successfully from a temporary source copy using Python 3.12.10, setuptools and wheel. `git diff --check` passed, and `messages.json` remains unchanged.
 
 ## Roadmap status
 
@@ -28,7 +28,8 @@ Latest Phase 2C validation: the full suite passed (227 tests). A wheel build fro
 - **Phase 2A implemented foundation:** bounded PowerShell 4104 and selected Security/System events; Sysmon IDs 2 and 14; source-specific categories and registration; read-only channel/audit-policy checks; oldest-retained channel-record queries; separated config identity, known rule-group mappings, observations and record bounds; coverage caveats and focused tests. Representative Windows-host/configuration validation remains unverified.
 - **Phase 2B partial foundation:** checksummed Ichnos offline bundle v1; read-only verified import of fixture-tested Chromium downloads and redirect chains; registered source coverage and weak historical finding; audited PE/OOXML metadata; and Prefetch raw-header validation. Browser visits/other browsers, full Prefetch, LNK/Jump Lists, WMI/BITS, Shimcache/Amcache, EVTX/pcap and PDF/Exif remain unsupported. External hash lookup is deferred pending explicit-consent and provider privacy/license review; no network lookup is made.
 - **Phase 2C implemented foundation:** measured user/PID/source/time query shapes before adding the supported composite indexes; added exact source/user/PID and source-filtered file/process/program/destination pivots; added typed uncertain relations and provenance-preserving burst groups; added coverage-aware PowerShell/account rules and contextual baseline; extended answer keys to assert forbidden evidence and measured four Sysmon/history source combinations. Remaining work: representative-host profiling, richer cross-source entity resolution and scenario diversity; no unsupported telemetry-based behavior is inferred.
-- **Phase 3 proposal:** optional AI strictly over bounded, cited findings/facts (never raw XML), benchmarked against deterministic scenario answers; later `ask`/shell/UI, notify-only watch, reversible approved L3 actions, encryption and packaging hardening. None is currently implemented.
+- **Phase 3 AI foundation implemented:** `src/ichnos/ai.py` defines replaceable provider/request/response/error interfaces, an unavailable no-network default, a deterministic test provider, a fixed-budget context built only from redacted findings, typed facts, source coverage summaries and provenance event IDs, an audited L0 read-only tool allowlist with a three-step/result-size cap, and strict event-citation verification. `ichnos ask` is opt-in and reports that its provider is unavailable/unconfigured; no configured provider or provider data collection exists. Model and tool output remain untrusted. This foundation does not infer malicious intent or device safety.
+- **Phase 3 remaining:** real provider integration and privacy/legal review, scenario-benchmarked answer quality, broader question handling, watch/notification, any state-changing response, store encryption, packaging hardening and representative-host validation. Each requires separate consent, threat review and end-to-end testing.
 
 See [plan.md](plan.md) for the master roadmap and [forensic-gap-analysis.md](forensic-gap-analysis.md) for evidence and proposals.
 

@@ -4,7 +4,7 @@
 
 - Privileged agent: attacker wants to gain or abuse local control of the collector. Mitigation: least privilege, keep the privileged collector tiny and separate. (Collector needs admin to read the Sysmon log.)
 - Log tampering: attacker alters local evidence or database contents. Mitigation: IMPLEMENTED event and audit SHA-256 hash chains with verification and HMAC checkpoints; these detect changes against trusted chain state but do not protect the database or local keys from an attacker with file access.
-- Prompt injection via log content: attacker injects malicious text into file names, command lines, or URLs. Mitigation: treat all log content as data; the LLM gets read-only tools and must cite event IDs; deterministic code verifies claims.
+- Prompt injection via log content: attacker injects malicious text into file names, command lines, or URLs. The current Phase 3 foundation has no configured/live model. Its future provider boundary receives only a fixed-size context of redacted finding claims, typed fact labels/relations, source coverage summaries and provenance event IDs; raw XML, command lines and paths are excluded. Model/provider/tool text is untrusted. AI tool plans are limited to named L0 read-only tools through the existing policy-gated/audited runner, with a three-step budget and bounded results. Citation verification rejects malformed, unsupported, out-of-context or database-missing event IDs and returns insufficient evidence. This verifies references, not the truth of conclusions.
 - Secrets inside telemetry: attacker hides tokens or credentials in URLs or command lines. Mitigation: parsed event-15/Defender URLs strip query strings; selected text fields and retained XML are bounded, but raw XML remains unredacted local evidence and must NEVER be sent to an LLM or external service.
 - Message-template substitution: attacker-controlled data alters rendered event text. Mitigation: parse XML only (IMPLEMENTED).
 - Unusual or lookalike characters in file names: attacker confuses records with visually similar names. Mitigation: handle encoding losses carefully; see `notes.md` for known limitations.
@@ -19,6 +19,13 @@
 
 - Primary risk: the collector sees privileged Windows log data and writes it to a local database.
 - Design goal: keep evidence local, preserve raw XML, and ensure later analysis cites the exact event IDs that support every conclusion.
+
+## Phase 3 AI boundary
+
+- VERIFIED (code: `src/ichnos/ai.py`, `src/ichnos/cli.py`): the default provider is unavailable and has no network implementation; `ichnos ask` requires `--allow-ai`, and even then reports that the provider is unavailable/unconfigured. No provider data collection occurs.
+- VERIFIED (code): only explicitly redacted finding claims, typed fact categories/relations, compact source coverage counts/statuses, and event IDs enter bounded context. Entity keys and raw event fields are excluded; context is capped at 12,000 serialized characters, with omitted-item counts.
+- VERIFIED (code): the AI tool planner's allowlist is restricted to `coverage`, `investigate_window`, and `events_in_window`; attempts, results and refusals are audited, input validation remains in the existing tool runner, plans are capped at three steps, and oversized result payloads are omitted.
+- LIMITATION: citation verification proves that references exist in-context and in the local database, not that prose claims are true. This foundation must not determine malicious intent or device safety. Provider integration, user-consent UX, scenario answer-quality benchmarks, and any network/state-changing operation remain deferred.
 
 ## Coverage, integrity, and reporting (round 2)
 
