@@ -87,7 +87,11 @@ def _parser() -> argparse.ArgumentParser:
     run = commands.add_parser(
         "run",
         help="collect configured local evidence and run deterministic checks",
-        description="Run the standard evidence check. Collection is included; no separate 'ichnos collect' step is needed.",
+        description=(
+            "Run the standard evidence check. Collection is included; no separate 'ichnos collect' step is needed. "
+            "Default output shows up to two main findings, relevant coverage, and one next action. "
+            "Use --json for the complete versioned result, including secondary findings and detailed checks."
+        ),
     )
     _add_common_options(run)
     run.add_argument(
@@ -99,7 +103,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--json",
         action="store_true",
-        help="print the complete versioned JSON result instead of the concise summary",
+        help="print the complete versioned JSON result, including full event IDs, instead of the concise summary",
     )
 
     protocol = commands.add_parser(
@@ -339,9 +343,13 @@ def _run_protocol_list() -> int:
     return 0
 
 
-def _finding_display_groups(findings: Sequence[Finding]) -> list[tuple[Finding, int, tuple[str, ...]]]:
+def _main_finding_groups(findings: Sequence[Finding]) -> list[tuple[Finding, int, tuple[str, ...]]]:
     groups: dict[tuple[str, str, str, str, str], tuple[Finding, int, list[str]]] = {}
     for finding in findings:
+        if not finding.evidence or finding.rule_id in {"download_source", "browser_history_downloads"}:
+            continue
+        if finding.rule_id == "system_changes" and finding.claim.startswith("Recorded services or scheduled tasks:"):
+            continue
         key = (
             finding.rule_id,
             finding.claim,
@@ -364,7 +372,7 @@ def _finding_display_groups(findings: Sequence[Finding]) -> list[tuple[Finding, 
         for group in groups.values()
     ]
     result.sort(key=lambda item: _finding_sort_key(item[0]))
-    return result
+    return result[:2]
 
 
 def _finding_sort_key(finding: Finding) -> tuple[int, int, int, str]:
@@ -406,99 +414,92 @@ def _coverage_source_name(source: object) -> str:
     }.get(str(source), _clean(str(source)))
 
 
-def _coverage_summary_line(source_coverage: Sequence[dict[str, object]]) -> str:
-    incomplete = [item for item in source_coverage if item.get("status") != "covered"]
-    if not incomplete:
-        return "Coverage: configured sources covered" if source_coverage else "Coverage: unavailable"
-    order = {
-        "defender": 0,
-        "sysmon": 1,
-        "windows_security": 2,
-        "windows_eventlog": 3,
-        "zone_identifier": 4,
+def _coverage_summary_line(
+    source_coverage: Sequence[dict[str, object]],
+    findings: Sequence[Finding],
+    partial: bool,
+) -> str:
+    source_status = {
+        str(item.get("source")): str(item.get("status", "unknown"))
+        for item in source_coverage
     }
-    incomplete.sort(key=lambda item: (not bool(item.get("enabled")), order.get(str(item.get("source")), 10)))
-    labels: list[str] = []
-    for item in incomplete[:5]:
-        status = _clean(str(item.get("status", "unknown")))
-        reasons = item.get("reasons", ())
-        reason_text = " ".join(str(reason) for reason in reasons) if isinstance(reasons, (tuple, list)) else ""
-        reason_suffix = " (access denied)" if "access denied" in reason_text.casefold() else ""
-        labels.append(f"{_coverage_source_name(item.get('source'))} {status}{reason_suffix}")
-    remaining = len(incomplete) - len(labels)
-    if remaining:
-        labels.append(f"+{remaining} other incomplete")
-    return "Coverage: " + "; ".join(labels)
+    relevant_sources = dict.fromkeys(
+        source
+        for finding in findings
+        for source in finding.required_sources
+    )
+    gaps = []
+    for source in relevant_sources:
+        status = source_status.get(source, "unknown")
+        if status != "covered":
+            label = "partial" if status == "partial" else "unavailable"
+            gaps.append(f"{_coverage_source_name(source)} {label}")
+    if gaps:
+        labels = gaps[:3]
+        if len(gaps) > len(labels):
+            labels.append("other relevant sources incomplete")
+        return "Coverage: " + "; ".join(labels)
+    if findings:
+        return "Coverage: main finding sources covered"
+    if partial:
+        return "Coverage: incomplete"
+    return "Coverage: complete"
+
+
+def _result_state(result: ProtocolResult, has_findings: bool) -> str:
+    if has_findings:
+        return "Confirmed in this window (recorded evidence; malicious activity is not established)"
+    if not result.integrity_ok or result.partial:
+        return "Possible but undercovered"
+    return "No implemented check found anything"
 
 
 def _render_protocol_summary(result: ProtocolResult) -> str:
     findings = result.findings
-    groups = _finding_display_groups(findings)
-    if findings:
-        summary = (
-            "Defender detection recorded; review the evidence."
-            if any(item.rule_id == "av_detection" for item in findings)
-            else f"{len(groups)} finding group(s) need review."
-        )
-    elif not result.integrity_ok:
-        summary = "Integrity could not be verified; stored evidence was not reviewed."
-    elif result.partial:
-        summary = "No findings recorded; source coverage is incomplete."
-    else:
-        summary = "No findings recorded in the available evidence."
-
+    groups = _main_finding_groups(findings)
     classification = {
         "findings_require_review": "Findings require review",
         "insufficient_or_unknown_coverage": "Insufficient or unknown coverage",
         "no_notable_findings": "No notable findings in available records",
     }.get(result.classification, _clean(str(result.classification)))
     integrity = "verified" if result.integrity_ok else "not verified"
+    has_recorded_findings = any(finding.evidence for finding in findings)
     lines = [
         "Ichnos run summary",
-        f"Summary: {summary}",
-        f"Classification: {classification} | Partial: {'yes' if result.partial else 'no'}",
+        f"Result: {_result_state(result, has_recorded_findings)}",
+        f"Classification: {classification}",
         (
             f"Integrity: {integrity} | Window (UTC): "
             f"{result.window_start:%Y-%m-%d %H:%M} to {result.window_end:%Y-%m-%d %H:%M}"
         ),
+        "",
+        "Main findings:",
     ]
     if groups:
-        lines.append("Findings (ranked):")
-        for rank, (finding, count, evidence) in enumerate(groups, 1):
+        for finding, _, evidence in groups:
             claim = _clean(finding.claim)
-            if finding.rule_id == "download_source":
-                claim = claim.replace("Weak download-source context", "Download-source context", 1)
-                claim = "Supporting context (weak/ambiguous provenance): " + claim
-            elif count > 1 and finding.rule_id == "av_detection":
-                claim += f" (repeated x{count})"
-            sources = ", ".join(_coverage_source_name(source) for source in finding.required_sources)
-            lines.append(f"{rank}. {claim}")
-            lines.append(
-                f"   Evidence/status: {len(evidence)} record(s); {sources or 'source'} "
-                f"{finding.coverage_status} | Strength: {finding.strength} | "
-                f"Next: {_clean(finding.needed_followup)}"
-            )
+            if finding.rule_id == "av_detection" and "eicar" in claim.casefold() and "quarantin" in claim.casefold():
+                claim = "Defender recorded the EICAR detection and quarantine."
+            source = _coverage_source_name(finding.required_sources[0]) if finding.required_sources else "Source not recorded"
+            lines.append(f"- {claim} ({finding.strength} evidence; {source}, {len(evidence)} records).")
     else:
-        lines.append("Findings: none recorded")
-    lines.append(_coverage_summary_line(result.source_coverage))
-    caveat = (
-        "Coverage is incomplete; missing events cannot be ruled out."
-        if result.partial
-        else "Results describe recorded evidence only; they do not establish device safety."
-    )
-    lines.append("Caveat: " + caveat)
+        lines.append("- No primary findings recorded.")
+    lines.extend(("", _coverage_summary_line(result.source_coverage, [group[0] for group in groups], result.partial)))
     critical = next(
-        (finding for finding in findings if finding.rule_id == "av_detection"),
+        (finding for finding, _, _ in groups if finding.rule_id == "av_detection"),
         None,
     )
     if critical is not None:
         next_action = critical.needed_followup
     elif groups:
         next_action = groups[0][0].needed_followup
+    elif not result.integrity_ok:
+        next_action = "Verify stored evidence integrity before reviewing records."
     elif result.partial:
-        next_action = "Address incomplete source coverage before drawing conclusions."
+        next_action = "Restore relevant source coverage before drawing conclusions."
     else:
-        next_action = "Continue monitoring the available evidence sources."
+        next_action = "Continue collecting evidence."
+    lines.append("")
     lines.append("Next: " + _clean(next_action))
     return "\n".join(lines)
 

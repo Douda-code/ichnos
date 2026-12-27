@@ -769,14 +769,10 @@ def system_changes(query: Query, anchor: Anchor, coverage: CoverageReport) -> Ru
     ][:15]
     service_events = [
         event
-        for category in ("service_entry", "security_service_install", "system_service_install")
+        for category in ("security_service_install", "system_service_install")
         for event in query.events_in_window(anchor.start, anchor.end, category=category)
     ][:15]
-    task_events = [
-        event
-        for category in ("scheduled_task", "security_task_create")
-        for event in query.events_in_window(anchor.start, anchor.end, category=category)
-    ][:15]
+    task_events = query.events_in_window(anchor.start, anchor.end, category="security_task_create")[:15]
 
     findings: list[Finding] = []
     if file_events:
@@ -798,14 +794,6 @@ def system_changes(query: Query, anchor: Anchor, coverage: CoverageReport) -> Ru
         source_requirements = tuple(
             source
             for present, source in (
-                (
-                    any(event.category == "service_entry" for event in service_events),
-                    "windows_services",
-                ),
-                (
-                    any(event.category == "scheduled_task" for event in task_events),
-                    "scheduled_tasks",
-                ),
                 (
                     any(event.category == "security_service_install" or event.category == "security_task_create" for event in combined),
                     "windows_security",

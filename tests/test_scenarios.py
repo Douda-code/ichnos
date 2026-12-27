@@ -342,12 +342,12 @@ def test_scenario_3_log_clear_persistence_and_gap_passes_answer_key() -> None:
         ),
         _ev(
             "s3-svc",
-            "windows_services",
-            "service_entry",
+            "windows_security",
+            "security_service_install",
             6,
-            source_event_id=0,
+            source_event_id=4697,
             image=r"C:\Temp\helper.exe",
-            details={"service_name": "TempHelperSvc"},
+            details={"servicename": "TempHelperSvc", "servicefilename": r"C:\Temp\helper.exe"},
         ),
         _ev(
             "s3-gap",

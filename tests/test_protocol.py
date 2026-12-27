@@ -416,6 +416,8 @@ def test_protocol_cli_lists_help_and_runs_with_internal_collection(tmp_path: Pat
     assert "--hours" in help_text
     assert "--json" in help_text
     assert "Collection is included" in help_text
+    assert "up to two main findings" in help_text
+    assert "secondary findings and detailed checks" in help_text
     assert "--days" not in help_text
     assert "regular" not in help_text
 
@@ -430,11 +432,13 @@ def test_protocol_cli_lists_help_and_runs_with_internal_collection(tmp_path: Pat
     assert main(["run", "--db", str(database), "--config", str(config)]) == 0
     output = capsys.readouterr().out
     assert output.startswith("Ichnos run summary\n")
-    assert "Classification:" in output and "Partial:" in output
+    assert "Result: Possible but undercovered" in output
+    assert "Classification:" in output
     assert "Integrity: verified" in output
     assert "Window (UTC):" in output
-    assert "Coverage:" in output
-    assert "Caveat:" in output and "Next:" in output
+    assert "Main findings:" in output
+    assert "Coverage: incomplete" in output
+    assert "Caveat:" not in output and "Next:" in output
     with pytest.raises(json.JSONDecodeError):
         json.loads(output)
 
@@ -446,6 +450,9 @@ def test_protocol_cli_lists_help_and_runs_with_internal_collection(tmp_path: Pat
     assert output["protocol"] == "regular"
     assert output["schema_version"] == 2
     assert "source_coverage" in output
+    assert isinstance(output["findings"], list)
+    assert isinstance(output["checks"], list)
+    assert isinstance(output["evidence_event_ids"], list)
     assert output["integrity_ok"] is True
 
     assert main([
@@ -458,7 +465,7 @@ def test_protocol_cli_lists_help_and_runs_with_internal_collection(tmp_path: Pat
     ]) == 1
 
 
-def test_concise_summary_ranks_and_groups_eicar_evidence() -> None:
+def test_concise_summary_shows_main_eicar_evidence_only() -> None:
     from types import SimpleNamespace
 
     from ichnos.cli import _render_protocol_summary
@@ -488,8 +495,38 @@ def test_concise_summary_ranks_and_groups_eicar_evidence() -> None:
         coverage_status="unknown",
         needed_followup="Compare with the browser's own download history.",
     )
+    log_clear = Finding(
+        rule_id="log_cleared",
+        claim="Windows Security recorded an event log clear.",
+        evidence=("log-clear-1",),
+        strength="strong",
+        benign_alternatives=(),
+        required_sources=("windows_security",),
+        coverage_status="unknown",
+        needed_followup="Review the event log clear record and nearby events.",
+    )
+    persistence = Finding(
+        rule_id="persistence_writes",
+        claim="A persistence location was modified.",
+        evidence=("persistence-1",),
+        strength="weak",
+        benign_alternatives=(),
+        required_sources=("sysmon",),
+        coverage_status="unknown",
+        needed_followup="Review the modified location.",
+    )
+    service_noise = Finding(
+        rule_id="system_changes",
+        claim="Recorded services or scheduled tasks: ExampleService.",
+        evidence=("service-1",),
+        strength="weak",
+        benign_alternatives=(),
+        required_sources=("windows_security",),
+        coverage_status="unknown",
+        needed_followup="Verify the registered executable paths and trigger accounts.",
+    )
     result = SimpleNamespace(
-        findings=(download, av, repeated_av),
+        findings=(download, av, repeated_av, log_clear, persistence, service_noise),
         classification="findings_require_review",
         partial=True,
         integrity_ok=True,
@@ -504,13 +541,68 @@ def test_concise_summary_ranks_and_groups_eicar_evidence() -> None:
 
     rendered = _render_protocol_summary(result)
 
-    assert rendered.index("Defender detected") < rendered.index("Supporting context")
-    assert "repeated x2" in rendered
-    assert "4 record(s)" in rendered
-    assert "weak/ambiguous provenance" in rendered
-    assert "Defender partial" in rendered
-    assert "Sysmon unknown (access denied)" in rendered
-    assert "Security unknown" in rendered
-    assert "Caveat:" in rendered and "Next:" in rendered
+    assert "Main findings:\n- Defender recorded the EICAR detection and quarantine." in rendered
+    assert "(strong evidence; Defender, 4 records)." in rendered
+    assert "- Windows Security recorded an event log clear." in rendered
+    assert rendered.count("\n- ") == 2
+    assert "Coverage: Defender partial; Security unavailable" in rendered
+    assert "Supporting context" not in rendered
+    assert "Weak download-source" not in rendered
+    assert "Recorded services or scheduled tasks" not in rendered
+    assert "persistence location" not in rendered
+    assert "Confirmed in this window" in rendered
+    assert "Next: Verify Defender's recorded quarantine action and the file hash." in rendered
+    assert "Coverage warning:" not in rendered
+    assert "Findings (ranked)" not in rendered
+    assert "1." not in rendered
     assert not rendered.lstrip().startswith("{")
+
+
+def test_concise_summary_distinguishes_complete_empty_result() -> None:
+    from types import SimpleNamespace
+
+    from ichnos.cli import _render_protocol_summary
+
+    result = SimpleNamespace(
+        findings=(),
+        classification="no_notable_findings",
+        partial=False,
+        integrity_ok=True,
+        window_start=NOW - timedelta(hours=1),
+        window_end=NOW,
+        source_coverage=({"source": "defender", "status": "covered", "enabled": True, "reasons": ()},),
+    )
+
+    rendered = _render_protocol_summary(result)
+
+    assert "Result: No implemented check found anything" in rendered
+    assert "Main findings:\n- No primary findings recorded." in rendered
+    assert "Coverage: complete" in rendered
+
+
+def test_undercovered_next_identifies_collection_failure() -> None:
+    from types import SimpleNamespace
+
+    from ichnos.cli import _render_protocol_summary
+
+    result = SimpleNamespace(
+        findings=(),
+        classification="insufficient_or_unknown_coverage",
+        partial=True,
+        integrity_ok=True,
+        window_start=NOW - timedelta(hours=1),
+        window_end=NOW,
+        source_coverage=(
+            {"source": "sysmon", "status": "unknown", "enabled": True, "reasons": ("Latest protocol collection failed: access denied",)},
+        ),
+    )
+
+    rendered = _render_protocol_summary(result)
+
+    assert "Result: Possible but undercovered" in rendered
+    assert "Coverage: incomplete" in rendered
+    assert "Sysmon" not in rendered
+    assert "Security" not in rendered
+    assert "Missing evidence:" not in rendered
+    assert "Next: Restore relevant source coverage before drawing conclusions." in rendered
 

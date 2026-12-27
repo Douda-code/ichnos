@@ -320,7 +320,7 @@ def test_log_clear_rule_matches_actor_process_image() -> None:
     assert finding.evidence == ("clear", "actor")
 
 
-def test_service_and_task_findings_require_their_collectors_not_sysmon() -> None:
+def test_service_and_task_inventories_are_not_registration_change_findings() -> None:
     service = event(
         "service-change",
         "windows_services",
@@ -354,9 +354,7 @@ def test_service_and_task_findings_require_their_collectors_not_sysmon() -> None
         result = RULES[8](Query(store), window_anchor(), coverage)
     finally:
         store.close()
-    finding = result.findings[0]
-    assert finding.required_sources == ("windows_services", "scheduled_tasks")
-    assert finding.coverage_status == "covered"
+    assert result.findings == ()
 
 
 def test_security_service_install_uses_security_source_coverage() -> None:
