@@ -26,7 +26,7 @@ from ichnos.playbooks.detection import (
     run_detection_playbook,
     run_detection_playbooks,
 )
-from ichnos.protocol import MAX_PROTOCOL_DAYS, PROTOCOLS, run_regular_protocol
+from ichnos.protocol import MAX_PROTOCOL_HOURS, PROTOCOLS, run_regular_protocol
 from ichnos.query.api import Query
 from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
@@ -49,10 +49,10 @@ def _positive_int(value: str) -> int:
     return number
 
 
-def _protocol_days(value: str) -> int:
+def _protocol_hours(value: str) -> int:
     number = _positive_int(value)
-    if number > MAX_PROTOCOL_DAYS:
-        raise argparse.ArgumentTypeError(f"must not exceed {MAX_PROTOCOL_DAYS} days")
+    if number > MAX_PROTOCOL_HOURS:
+        raise argparse.ArgumentTypeError(f"must not exceed {MAX_PROTOCOL_HOURS} hours")
     return number
 
 
@@ -84,18 +84,25 @@ def _parser() -> argparse.ArgumentParser:
         help="also print the chronological timeline of recorded events",
     )
 
-    protocol = commands.add_parser("protocol", help="run or list deterministic evidence protocols")
+    protocol = commands.add_parser(
+        "protocol",
+        help="run the regular evidence check (collection is included) or list protocols",
+    )
     protocol_commands = protocol.add_subparsers(dest="protocol_action", required=True, parser_class=_ArgumentParser)
     protocol_list = protocol_commands.add_parser("list", help="list protocol stages and internal subprotocols")
     _add_common_options(protocol_list)
-    protocol_run = protocol_commands.add_parser("run", help="run a deterministic protocol on local evidence")
+    protocol_run = protocol_commands.add_parser(
+        "run",
+        help="collect configured local evidence and run deterministic checks",
+        description="Run the regular protocol. Collection is included; no separate 'ichnos collect' step is needed.",
+    )
     _add_common_options(protocol_run)
     protocol_run.add_argument("name", choices=tuple(PROTOCOLS), help="registered protocol name")
     protocol_run.add_argument(
-        "--days",
-        type=_protocol_days,
-        default=PROTOCOLS["regular"].default_days,
-        help=f"UTC lookback window in days (default: {PROTOCOLS['regular'].default_days}; maximum: {MAX_PROTOCOL_DAYS})",
+        "--hours",
+        type=_protocol_hours,
+        default=PROTOCOLS["regular"].default_hours,
+        help=f"UTC lookback window in hours (default: {PROTOCOLS['regular'].default_hours}; maximum: {MAX_PROTOCOL_HOURS})",
     )
 
     ask = commands.add_parser(
@@ -300,8 +307,8 @@ def _run_protocol_list() -> int:
             {
                 "name": spec.name,
                 "description": spec.description,
-                "default_days": spec.default_days,
-                "max_days": spec.max_days,
+                "default_hours": spec.default_hours,
+                "max_hours": spec.max_hours,
                 "result_schema_version": spec.result_schema_version,
                 "stages": [
                     {
@@ -327,7 +334,7 @@ def _run_protocol_list() -> int:
     return 0
 
 
-def _run_protocol(settings: Settings, name: str, days: int) -> int:
+def _run_protocol(settings: Settings, name: str, hours: int) -> int:
     if name != "regular":
         raise ValueError(f"protocol {name!r} is not registered")
     db_path = _prepare_database(settings)
@@ -335,7 +342,7 @@ def _run_protocol(settings: Settings, name: str, days: int) -> int:
         result = run_regular_protocol(
             store,
             settings,
-            days=days,
+            hours=hours,
             state_path=settings.data_dir / "protocol-state.json",
             database_identity=db_path.resolve(),
         )
@@ -689,7 +696,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.protocol_action == "list":
                 return _run_protocol_list()
             if args.protocol_action == "run":
-                return _run_protocol(settings, args.name, args.days)
+                return _run_protocol(settings, args.name, args.hours)
         if args.command == "ask":
             return _run_ask(settings, args.question, args.days, args.allow_ai)
         if args.command == "status":

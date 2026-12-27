@@ -10,7 +10,7 @@ from ichnos.cli import main
 from ichnos.config import Settings
 from ichnos.ingest import IngestReport
 from ichnos.protocol import (
-    MAX_PROTOCOL_DAYS,
+    MAX_PROTOCOL_HOURS,
     PROTOCOLS,
     _compare_snapshots,
     run_regular_protocol,
@@ -83,9 +83,9 @@ def _record_coverage(store: SQLiteStore, source: str = "sysmon") -> None:
 
 def test_protocol_metadata_has_ordered_dependencies_and_internal_subprotocols() -> None:
     protocol = PROTOCOLS["regular"]
-    assert protocol.default_days == 7
-    assert protocol.max_days == MAX_PROTOCOL_DAYS
-    assert protocol.result_schema_version == 1
+    assert protocol.default_hours == 1
+    assert protocol.max_hours == MAX_PROTOCOL_HOURS
+    assert protocol.result_schema_version == 2
     names = [stage.name for stage in protocol.stages]
     assert names.index("integrity") < names.index("coverage") < names.index("parse_normalize")
     assert protocol.stages[1].depends_on == ("integrity_preflight",)
@@ -105,7 +105,7 @@ def test_clean_baseline_returns_no_findings_and_explicit_unknown_coverage(tmp_pa
         result = run_regular_protocol(
             store,
             settings,
-            days=1,
+            hours=1,
             now=NOW,
             state_path=tmp_path / "protocol-state.json",
             database_identity=tmp_path / "events.db",
@@ -128,7 +128,7 @@ def test_new_anomaly_is_cited_and_terminal_subprotocol_is_routed(tmp_path: Path)
         result = run_regular_protocol(
             store,
             settings,
-            days=1,
+            hours=1,
             now=NOW,
             state_path=tmp_path / "protocol-state.json",
             database_identity=tmp_path / "events.db",
@@ -150,7 +150,7 @@ def test_repeated_finding_is_unchanged_and_state_does_not_store_raw_fields(tmp_p
         store.add(_event("repeat-terminal", "process_create", image=r"C:\Windows\System32\cmd.exe"))
         _record_coverage(store)
         kwargs = {
-            "days": 1,
+            "hours": 1,
             "state_path": state,
             "database_identity": tmp_path / "events.db",
             "collector": lambda *_: {},
@@ -173,7 +173,7 @@ def test_finding_after_clean_run_is_classified_as_new(tmp_path: Path) -> None:
     with SQLiteStore() as store:
         _record_coverage(store)
         common = {
-            "days": 1,
+            "hours": 1,
             "now": NOW,
             "state_path": state,
             "database_identity": "db",
@@ -194,7 +194,7 @@ def test_incompatible_snapshot_scopes_are_not_compared() -> None:
         "schema_version": 1,
         "machine_identity": "host-a",
         "database_identity": "db-a",
-        "window_days": 7,
+        "window_hours": 168,
         "window_start": "2026-12-20T00:00:00+00:00",
         "window_end": "2026-12-27T00:00:00+00:00",
         "coverage_contract": "coverage-a",
@@ -221,7 +221,7 @@ def test_incompatible_snapshot_scopes_are_not_compared() -> None:
     for key, value in (
         ("machine_identity", "host-b"),
         ("database_identity", "db-b"),
-        ("window_days", 30),
+        ("window_hours", 720),
         ("coverage_contract", "coverage-b"),
         ("enabled_sources", ["defender"]),
         ("source_config", {"sysmon": "config-b"}),
@@ -253,7 +253,7 @@ def test_baseline_annotations_preserve_event_provenance_and_do_not_emit_noise(tm
         result = run_regular_protocol(
             store,
             settings,
-            days=1,
+            hours=1,
             now=NOW,
             state_path=tmp_path / "state.json",
             database_identity="db",
@@ -274,7 +274,7 @@ def test_collection_stage_failure_returns_a_partial_protocol_result(tmp_path: Pa
         result = run_regular_protocol(
             store,
             settings,
-            days=1,
+            hours=1,
             now=NOW,
             state_path=tmp_path / "state.json",
             database_identity="db",
@@ -341,7 +341,64 @@ def test_local_reference_catalog_is_bounded_and_provider_neutral(tmp_path: Path)
         load_reference_data(path)
 
 
-def test_protocol_cli_lists_help_and_runs_with_explicit_window(tmp_path: Path, capsys) -> None:
+def test_regular_protocol_defaults_to_one_hour_and_collects_internally(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from ichnos import protocol
+
+    settings = _settings(tmp_path)
+    calls = []
+
+    def collect(store, received_settings):
+        calls.append((store, received_settings))
+        return {}
+
+    monkeypatch.setattr(protocol, "ingest_all", collect)
+    with SQLiteStore() as store:
+        result = run_regular_protocol(
+            store,
+            settings,
+            now=NOW,
+            state_path=tmp_path / "state.json",
+            database_identity="db",
+        )
+
+    assert len(calls) == 1
+    assert calls[0][1] is settings
+    assert result.window_end - result.window_start == timedelta(hours=1)
+    assert result.hours == 1
+    assert result.stages[1].name == "collect"
+
+
+def test_partial_collection_failure_preserves_results_and_coverage_caveats(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, "sysmon", "windows_services")
+    with SQLiteStore() as store:
+        result = run_regular_protocol(
+            store,
+            settings,
+            hours=1,
+            now=NOW,
+            state_path=tmp_path / "state.json",
+            database_identity="db",
+            collector=lambda *_: {
+                "sysmon": "access denied",
+                "windows_services": IngestReport(0, 0, 0, 0, []),
+            },
+        )
+
+    collect = next(stage for stage in result.stages if stage.name == "collect")
+    assert collect.status == "partial"
+    assert result.partial
+    assert result.integrity_ok
+    assert result.classification == "insufficient_or_unknown_coverage"
+    assert any("sysmon: access denied" in error for error in collect.errors)
+    assert any("Latest protocol collection failed: access denied" in " ".join(item["reasons"])
+               for item in result.source_coverage)
+
+
+def test_protocol_cli_lists_help_and_runs_with_internal_collection(tmp_path: Path, capsys, monkeypatch) -> None:
+    from ichnos import protocol
+
     config = tmp_path / "config.toml"
     config.write_text(
         f'data_dir = "{tmp_path.as_posix()}"\nenabled_sources = []\n',
@@ -350,26 +407,39 @@ def test_protocol_cli_lists_help_and_runs_with_explicit_window(tmp_path: Path, c
     assert main(["protocol", "list"]) == 0
     listing = json.loads(capsys.readouterr().out)
     assert listing["protocols"][0]["name"] == "regular"
-    assert listing["protocols"][0]["result_schema_version"] == 1
+    assert listing["protocols"][0]["result_schema_version"] == 2
+    assert listing["protocols"][0]["default_hours"] == 1
     with pytest.raises(SystemExit) as help_exit:
         main(["protocol", "run", "--help"])
     assert help_exit.value.code == 0
-    capsys.readouterr()
+    help_text = capsys.readouterr().out
+    assert "--hours" in help_text
+    assert "Collection is included" in help_text
+    assert "--days" not in help_text
 
     database = tmp_path / "events.db"
+    collection_calls = []
+
+    def collect(store, settings):
+        collection_calls.append(settings)
+        return {}
+
+    monkeypatch.setattr(protocol, "ingest_all", collect)
     assert main([
-        "protocol", "run", "regular", "--days", "1",
+        "protocol", "run", "regular",
         "--db", str(database), "--config", str(config),
     ]) == 0
     output = json.loads(capsys.readouterr().out)
-    assert output["days"] == 1
+    assert len(collection_calls) == 1
+    assert output["hours"] == 1
+    assert datetime.fromisoformat(output["window_end"]) - datetime.fromisoformat(output["window_start"]) == timedelta(hours=1)
     assert output["protocol"] == "regular"
-    assert output["schema_version"] == 1
+    assert output["schema_version"] == 2
     assert "source_coverage" in output
     assert output["integrity_ok"] is True
 
     assert main([
-        "protocol", "run", "regular", "--days", str(MAX_PROTOCOL_DAYS + 1),
+        "protocol", "run", "regular", "--hours", str(MAX_PROTOCOL_HOURS + 1),
         "--db", str(database), "--config", str(config),
     ]) == 1
 

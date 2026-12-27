@@ -20,9 +20,9 @@ from ichnos.query.api import Query
 from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
 
-MAX_PROTOCOL_DAYS = 365
-DEFAULT_PROTOCOL_DAYS = 7
-_STATE_SCHEMA_VERSION = 1
+MAX_PROTOCOL_HOURS = 365 * 24
+DEFAULT_PROTOCOL_HOURS = 1
+_STATE_SCHEMA_VERSION = 2
 _EVIDENCE_ID_LIMIT = 100
 
 StageStatus = Literal["completed", "partial", "failed", "blocked"]
@@ -47,8 +47,8 @@ class SubprotocolSpec:
 class ProtocolSpec:
     name: str
     description: str
-    default_days: int
-    max_days: int
+    default_hours: int
+    max_hours: int
     result_schema_version: int
     stages: tuple[StageSpec, ...]
     subprotocols: tuple[SubprotocolSpec, ...]
@@ -84,7 +84,7 @@ class ProtocolResult:
     completed_at: datetime
     window_start: datetime
     window_end: datetime
-    days: int
+    hours: int
     integrity_ok: bool
     integrity_summary: str
     stages: tuple[StageCheckpoint, ...]
@@ -154,9 +154,9 @@ _SUBPROTOCOLS = (
 REGULAR_PROTOCOL = ProtocolSpec(
     name="regular",
     description="Bounded local evidence collection, coverage-first deterministic checks, and cautious comparison.",
-    default_days=DEFAULT_PROTOCOL_DAYS,
-    max_days=MAX_PROTOCOL_DAYS,
-    result_schema_version=1,
+    default_hours=DEFAULT_PROTOCOL_HOURS,
+    max_hours=MAX_PROTOCOL_HOURS,
+    result_schema_version=2,
     stages=_STAGES,
     subprotocols=_SUBPROTOCOLS,
 )
@@ -194,18 +194,18 @@ def run_regular_protocol(
     store: SQLiteStore,
     settings: Settings,
     *,
-    days: int = DEFAULT_PROTOCOL_DAYS,
+    hours: int = DEFAULT_PROTOCOL_HOURS,
     now: datetime | None = None,
     state_path: str | Path | None = None,
     database_identity: str | Path | None = None,
-    collector: Callable[[SQLiteStore, Settings], dict[str, IngestReport | str]] = ingest_all,
+    collector: Callable[[SQLiteStore, Settings], dict[str, IngestReport | str]] | None = None,
 ) -> ProtocolResult:
     """Run the regular protocol using only the existing bounded collector and kernel APIs."""
-    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MAX_PROTOCOL_DAYS:
-        raise ValueError(f"days must be between 1 and {MAX_PROTOCOL_DAYS}")
+    if isinstance(hours, bool) or not isinstance(hours, int) or not 1 <= hours <= MAX_PROTOCOL_HOURS:
+        raise ValueError(f"hours must be between 1 and {MAX_PROTOCOL_HOURS}")
     end = now or datetime.now(timezone.utc)
     _require_utc(end)
-    start = end - timedelta(days=days)
+    start = end - timedelta(hours=hours)
     started_at = datetime.now(timezone.utc)
     stages: list[StageCheckpoint] = []
     empty_coverage: tuple[dict[str, object], ...] = ()
@@ -238,7 +238,7 @@ def run_regular_protocol(
         caveats.append(f"Evidence integrity is not verified: {preflight.summary}")
         caveats.extend(_LIMITATIONS)
         return _result(
-            started_at, datetime.now(timezone.utc), start, end, days, False, integrity_summary, stages,
+            started_at, datetime.now(timezone.utc), start, end, hours, False, integrity_summary, stages,
             empty_coverage, findings, checks, subprotocol_results, finding_changes,
             baseline_context, burst_groups, (), 0, caveats, comparison,
             partial=True,
@@ -248,7 +248,7 @@ def run_regular_protocol(
     collection_results: dict[str, IngestReport | str] = {}
     collection_errors: list[str] = []
     try:
-        collection_results = collector(store, settings)
+        collection_results = (collector or ingest_all)(store, settings)
         for name, result in collection_results.items():
             if isinstance(result, str):
                 collection_errors.append(f"{name}: {result}")
@@ -293,7 +293,7 @@ def run_regular_protocol(
         caveats.append(f"Evidence integrity is not verified: {integrity.summary}; stored evidence was not queried.")
         caveats.extend(_LIMITATIONS)
         return _result(
-            started_at, datetime.now(timezone.utc), start, end, days, False, integrity_summary, stages,
+            started_at, datetime.now(timezone.utc), start, end, hours, False, integrity_summary, stages,
             empty_coverage, findings, checks, subprotocol_results, finding_changes,
             baseline_context, burst_groups, (), 0, caveats, comparison,
             partial=True,
@@ -483,7 +483,7 @@ def run_regular_protocol(
         "machine_identity": machine_identity,
         "machine_context": machine_context,
         "database_identity": db_identity,
-        "window_days": days,
+        "window_hours": hours,
         "window_start": start.isoformat(),
         "window_end": end.isoformat(),
         "coverage_contract": coverage_contract,
@@ -563,7 +563,7 @@ def run_regular_protocol(
     caveats.extend(_LIMITATIONS)
     caveats.extend(collection_errors)
     return _result(
-        started_at, datetime.now(timezone.utc), start, end, days, integrity_ok, integrity_summary, stages,
+        started_at, datetime.now(timezone.utc), start, end, hours, integrity_ok, integrity_summary, stages,
         source_coverage, findings, checks, subprotocol_results, finding_changes,
         baseline_context, burst_groups, tuple(evidence_ids[:_EVIDENCE_ID_LIMIT]),
         omitted, caveats, comparison, classification=classification, partial=partial,
@@ -575,7 +575,7 @@ def _result(
     completed_at: datetime,
     window_start: datetime,
     window_end: datetime,
-    days: int,
+    hours: int,
     integrity_ok: bool,
     integrity_summary: str,
     stages: list[StageCheckpoint],
@@ -603,7 +603,7 @@ def _result(
         completed_at=completed_at,
         window_start=window_start,
         window_end=window_end,
-        days=days,
+        hours=hours,
         integrity_ok=integrity_ok,
         integrity_summary=integrity_summary,
         stages=tuple(stages),
@@ -756,7 +756,7 @@ def _compare_snapshots(
     compatibility_fields = (
         ("machine_identity", "host identity differs"),
         ("database_identity", "database identity differs"),
-        ("window_days", "time-window length differs"),
+        ("window_hours", "time-window length differs"),
         ("coverage_contract", "source coverage or configuration differs"),
         ("enabled_sources", "enabled source set differs"),
         ("source_config", "collector configuration differs"),
