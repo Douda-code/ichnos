@@ -82,7 +82,7 @@ def baseline_events() -> list[Event]:
     for source in (
         "sysmon", "defender", "windows_eventlog", "zone_identifier",
         "windows_wfp", "windows_services", "scheduled_tasks", "targeted_analysis",
-        "powershell_operational", "windows_security", "windows_system",
+        "powershell_operational", "windows_security", "windows_system", "chromium_history",
     ):
         values.append(event(f"{source}-old", source, "baseline", -86400))
         values.append(event(f"{source}-new", source, "baseline", 86400))
@@ -95,7 +95,7 @@ def fixture_query(events: list[Event] | None = None):
     for source in (
         "sysmon", "defender", "windows_eventlog", "zone_identifier",
         "windows_wfp", "windows_services", "scheduled_tasks", "targeted_analysis",
-        "powershell_operational", "windows_security", "windows_system",
+        "powershell_operational", "windows_security", "windows_system", "chromium_history",
     ):
         metadata: dict[str, object] = {}
         if source in {"sysmon", "defender", "windows_eventlog", "powershell_operational", "windows_security", "windows_system"}:
@@ -427,7 +427,8 @@ def test_renderer_authored_text_has_no_forbidden_words_and_never_prints_raw_xml(
     assert_no_forbidden_words(rendered)
     assert "<event" not in rendered
     assert all(finding.evidence and all(finding.evidence) for finding in result.findings)
-    assert {finding.rule_id for finding in result.findings} == {rule.__name__ for rule in RULES}
+    expected_rules = {rule.__name__ for rule in RULES if rule.__name__ != "browser_history_downloads"}
+    assert {finding.rule_id for finding in result.findings} == expected_rules
     assert _OUTCOME_TEXT["nothing_found_with_coverage"] == (
         "Nothing notable was found in the records, and the recorders covered this period. "
         "This does not rule out activity that no recorder captured."

@@ -14,6 +14,8 @@ from ichnos.findings.models import Anchor
 from ichnos.findings.render import render_investigation
 from ichnos.ingest import IngestReport, ingest_all
 from ichnos.integrity import read_key_file
+from ichnos.offline_bundle import create_bundle, require_verified_bundle
+from ichnos.offline_ingest import parse_offline_bundle, supported_parser_versions
 from ichnos.playbooks.detection import (
     _clean,
     _entry_from_event,
@@ -105,6 +107,19 @@ def _parser() -> argparse.ArgumentParser:
     _add_common_options(verify_checkpoint)
     verify_checkpoint.add_argument("--checkpoint", required=True, help="checkpoint JSON path")
     verify_checkpoint.add_argument("--key", required=True, help="external HMAC key file")
+
+    offline_collect = commands.add_parser("collect-offline", help="verify and import supported evidence from an offline bundle")
+    _add_common_options(offline_collect)
+    offline_collect.add_argument("bundle_dir", help="Ichnos offline bundle directory")
+
+    bundle = commands.add_parser("bundle", help="create or verify a checksummed offline evidence bundle")
+    bundle_commands = bundle.add_subparsers(dest="bundle_action", required=True, parser_class=_ArgumentParser)
+    bundle_create = bundle_commands.add_parser("create", help="copy evidence into a new offline bundle")
+    bundle_create.add_argument("source_dir", help="directory containing copied evidence")
+    bundle_create.add_argument("bundle_dir", help="new bundle output directory; must not already exist")
+    bundle_create.add_argument("--source-host", required=True, help="host name from which evidence was copied")
+    bundle_verify = bundle_commands.add_parser("verify", help="verify offline bundle checksums and inventory")
+    bundle_verify.add_argument("bundle_dir", help="Ichnos offline bundle directory")
     return parser
 
 
@@ -479,6 +494,67 @@ def _run_verify_checkpoint(settings: Settings, checkpoint_path: str, key_path: s
     return 0
 
 
+def _run_bundle_create(source_dir: str, bundle_dir: str, source_host: str) -> int:
+    manifest = create_bundle(
+        source_dir,
+        bundle_dir,
+        source_host=source_host,
+        parser_versions=supported_parser_versions(),
+    )
+    print(
+        f"Offline bundle created: id={_clean(str(manifest['bundle_id']))} "
+        f"files={len(manifest['files'])} path={_clean(str(bundle_dir))}"
+    )
+    return 0
+
+
+def _run_bundle_verify(bundle_dir: str) -> int:
+    verified = require_verified_bundle(bundle_dir)
+    manifest = verified.manifest or {}
+    print(
+        f"Offline bundle verified: id={_clean(str(manifest.get('bundle_id') or 'unknown'))} "
+        f"files={len(manifest.get('files', []))}"
+    )
+    return 0
+
+
+def _run_collect_offline(settings: Settings, bundle_dir: str) -> int:
+    parsed = parse_offline_bundle(bundle_dir)
+    now = datetime.now(timezone.utc)
+    db_path = _prepare_database(settings)
+    with SQLiteStore(str(db_path)) as store:
+        inserted, duplicates = store.add_new(parsed.events)
+        store.record_collection_run(
+            source="chromium_history",
+            collected_at=now,
+            started_at=now,
+            completed_at=datetime.now(timezone.utc),
+            oldest_available=None,
+            newest_available=None,
+            recording_start=None,
+            recording_end=None,
+            config_hash=None,
+            inserted=inserted,
+            duplicates=duplicates,
+            status="success",
+            source_metadata={
+                "bundle_id": parsed.bundle_id,
+                "source_host": parsed.source_host,
+                "artifacts_parsed": parsed.artifacts_parsed,
+                "parser_version": supported_parser_versions()["chromium_history"],
+                "skipped_rows": parsed.skipped_rows,
+                "truncated": parsed.truncated,
+                "coverage_note": "Imported history is point-in-time artifact evidence, not proof of continuous browser recording.",
+            },
+        )
+    print(
+        f"Offline import: host={_clean(parsed.source_host)} artifacts={parsed.artifacts_parsed} "
+        f"events={inserted} duplicates={duplicates} skipped={parsed.skipped_rows}"
+        f"{' truncated' if parsed.truncated else ''}"
+    )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = _parser().parse_args(argv)
@@ -501,6 +577,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_checkpoint(settings, args.out, args.key)
         if args.command == "verify-checkpoint":
             return _run_verify_checkpoint(settings, args.checkpoint, args.key)
+        if args.command == "bundle":
+            if args.bundle_action == "create":
+                return _run_bundle_create(args.source_dir, args.bundle_dir, args.source_host)
+            if args.bundle_action == "verify":
+                return _run_bundle_verify(args.bundle_dir)
+        if args.command == "collect-offline":
+            return _run_collect_offline(settings, args.bundle_dir)
         raise ValueError(f"unsupported command: {args.command}")
     except Exception as exc:
         message = str(exc).strip() or type(exc).__name__

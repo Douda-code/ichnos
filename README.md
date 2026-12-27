@@ -37,6 +37,18 @@ from ichnos.store import SQLiteStore
 # see tests/test_store.py for full examples
 ```
 
+## Offline evidence bundles
+
+Copy evidence artifacts into a new, checksummed bundle, then verify or import it:
+
+```powershell
+ichnos bundle create .\copied-evidence .\evidence-bundle --source-host LAB-HOST
+ichnos bundle verify .\evidence-bundle
+ichnos collect-offline .\evidence-bundle
+```
+
+The bundle operation never changes the copied source files and refuses to overwrite an existing output. Import verifies the manifest and every artifact before parsing. Current history support reads copied Chromium `History` databases under `browser\chromium\...`, imports download rows and URL redirect chains only, and strips URL credentials, query strings, and fragments. It does not parse visits, LNK/Jump Lists, native WMI/BITS data, or registry hives. Prefetch support currently validates only raw, uncompressed headers. PE and OOXML metadata are available through the audited, level-2 `file_metadata` tool; all parsing is local and bounded.
+
 ## Notes
 
 This project uses a `src` layout, so installing the package is the recommended way to make `import ichnos` work reliably.

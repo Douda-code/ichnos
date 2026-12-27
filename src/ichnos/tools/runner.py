@@ -118,7 +118,7 @@ def call_tool(
             if not isinstance(params, dict):
                 raise _ParameterError("params must be an object")
             validated = _validate_params(spec.params, params)
-            if name in {"hash_file", "signature_check", "yara_scan"}:
+            if name in {"hash_file", "signature_check", "yara_scan", "file_metadata"}:
                 targeted_run_started = datetime.now(timezone.utc)
             try:
                 if name in HANDLERS:

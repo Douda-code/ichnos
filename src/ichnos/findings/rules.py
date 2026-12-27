@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import timedelta
 from pathlib import PureWindowsPath
 from typing import Callable, TypeAlias
+from urllib.parse import urlsplit
 
 from ichnos.coverage import CoverageReport
 from ichnos.findings.baseline import is_routine
@@ -250,6 +251,55 @@ def download_source(query: Query, anchor: Anchor, coverage: CoverageReport) -> R
 
     checked = "Consulted " + (", ".join(dict.fromkeys(consulted)) if consulted else "Defender source URLs and matching download-tag records") + "."
     return _result("download_source", checked, findings, coverage, required)
+
+
+def browser_history_downloads(query: Query, anchor: Anchor, coverage: CoverageReport) -> RuleResult:
+    required = ("chromium_history",)
+    records = query.events_in_window(anchor.start, anchor.end, category="browser_download")
+    if anchor.kind == "file" and anchor.target:
+        target_name = PureWindowsPath(anchor.target).name.casefold()
+        records = [
+            event for event in records
+            if str(event.details.get("file_name") or "").casefold() == target_name
+        ]
+
+    findings: list[Finding] = []
+    for event in records:
+        file_name = clean_text(str(event.details.get("file_name") or "unnamed file"), max_len=260)
+        urls = event.details.get("url_chain")
+        first_host = ""
+        if isinstance(urls, list):
+            for candidate in urls:
+                if not isinstance(candidate, str):
+                    continue
+                cleaned, _ = strip_url_secrets(candidate)
+                try:
+                    first_host = urlsplit(cleaned).hostname or ""
+                except ValueError:
+                    first_host = ""
+                if first_host:
+                    break
+        source_note = f" from {clean_text(first_host, max_len=255)}" if first_host else ""
+        findings.append(
+            _finding(
+                "browser_history_downloads",
+                f"Copied Chromium history recorded a download for {file_name}{source_note}; "
+                "history may be incomplete or cleared and does not prove successful completion or execution.",
+                (event.event_id,),
+                "weak",
+                ("The record may be partial, and a download record does not establish that the file ran.",),
+                required,
+                _coverage_status(coverage, required),
+                "Compare with download tags, Defender records, and the named file's hash.",
+            )
+        )
+    return _result(
+        "browser_history_downloads",
+        "Checked imported Chromium download records; browsing visits are intentionally not collected.",
+        findings,
+        coverage,
+        required,
+    )
 
 
 def threat_setting_changed(query: Query, anchor: Anchor, coverage: CoverageReport) -> RuleResult:
@@ -664,6 +714,14 @@ def targeted_analysis_results(query: Query, anchor: Anchor, coverage: CoverageRe
         elif tool_name == "yara_scan":
             count = ev.details.get("match_count", 0)
             claim = f"Targeted YARA scan on {file_name} (sha256:{hash_short}...): {count} rule match(es)."
+        elif tool_name == "file_metadata":
+            metadata = ev.details.get("metadata")
+            format_name = (
+                str(metadata.get("format") or "unknown")
+                if isinstance(metadata, dict)
+                else "unknown"
+            )
+            claim = f"Targeted {format_name} metadata inspection on {file_name} (sha256:{hash_short}...)."
         else:
             claim = f"Targeted file hash for {file_name}: sha256:{hash_short}...."
         findings.append(
@@ -672,15 +730,15 @@ def targeted_analysis_results(query: Query, anchor: Anchor, coverage: CoverageRe
                 claim,
                 (ev.event_id,),
                 "weak",
-                ("A valid signature or empty YARA result does not guarantee a file is benign, and an unsigned file can still be legitimate.",),
+                ("Metadata is contextual; a valid signature or empty YARA result does not establish a file is benign, and unsigned files can be legitimate.",),
                 ("targeted_analysis",),
                 _coverage_status(coverage, ("targeted_analysis",)),
-                "Compare the file hash and signer against expected software sources.",
+                "Compare the file hash, signature, and metadata with expected software sources.",
             )
         )
     return _result(
         "targeted_analysis_results",
-        "Checked stored L2 targeted analysis results (hash, signature, YARA).",
+        "Checked stored L2 targeted analysis results (hash, signature, YARA, metadata).",
         findings,
         coverage,
         required,
@@ -703,4 +761,5 @@ RULES: list[Rule] = [
     network_activity,
     system_changes,
     targeted_analysis_results,
+    browser_history_downloads,
 ]

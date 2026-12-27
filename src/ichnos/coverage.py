@@ -23,6 +23,7 @@ _SOURCES = (
     "windows_services",
     "scheduled_tasks",
     "targeted_analysis",
+    "chromium_history",
     "powershell_operational",
     "windows_security",
     "windows_system",

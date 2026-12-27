@@ -10,6 +10,7 @@ from ichnos.coverage import coverage_for_window
 from ichnos.findings.engine import run_investigation
 from ichnos.findings.models import Anchor, InvestigationResult
 from ichnos.findings.render import render_investigation
+from ichnos.file_metadata import extract_file_metadata
 from ichnos.live import snapshot_connections, snapshot_processes, snapshot_startup_items
 from ichnos.query.api import ProcessNode, Query
 from ichnos.sanitize import clean_text, normalize_image
@@ -84,6 +85,7 @@ TOOLS: dict[str, ToolSpec] = {
     "hash_file": ToolSpec("hash_file", "Calculate a hash for one named file.", 2, "file", True, "low", (_one("path", max_len=1000),), True, "Reads the named file contents to calculate its SHA-256 hash."),
     "signature_check": ToolSpec("signature_check", "Inspect the signature of one named file.", 2, "file", True, "medium", (_one("path", max_len=1000),), True, "Hashes the named file and inspects its Authenticode signer identity."),
     "yara_scan": ToolSpec("yara_scan", "Scan one named file with an installed rule set.", 2, "file", True, "high", (_one("path", max_len=1000), _one("rule_path", required=False, max_len=1000)), True, "Hashes and scans the named file with a configured YARA rule file, returning matching rule names only."),
+    "file_metadata": ToolSpec("file_metadata", "Extract bounded metadata from one named PE or OOXML file.", 2, "file", True, "low", (_one("path", max_len=1000),), True, "Reads one named local file; PE/OOXML metadata can contain private document context, and no network access is used."),
     "quarantine_file": ToolSpec("quarantine_file", "Move one named file into quarantine.", 3, "file", False, "medium", (_one("path", max_len=1000),), False, "Would change the named file's location and access."),
     "end_process": ToolSpec("end_process", "End one named process by process ID.", 3, "process", False, "low", (_one("pid", "int", min=1, max=2**31 - 1),), False, "Would stop a running process and alter system state."),
 }
@@ -384,6 +386,16 @@ def _yara_scan(
     return data, truncated
 
 
+def _file_metadata(
+    store: SQLiteStore,
+    _settings: Settings,
+    params: dict[str, object],
+) -> tuple[dict[str, object], bool]:
+    data = extract_file_metadata(str(params["path"]))
+    store.add_new([build_targeted_event(data)])
+    return data, False
+
+
 HANDLERS: dict[str, Callable[[Query, dict[str, object]], tuple[dict[str, object], bool]]] = {
     "events_in_window": _events_in_window,
     "events_for_process": _events_for_process,
@@ -405,4 +417,5 @@ CONTEXT_HANDLERS: dict[str, Callable[[SQLiteStore, Settings, dict[str, object]],
     "hash_file": _hash_file,
     "signature_check": _signature_check,
     "yara_scan": _yara_scan,
+    "file_metadata": _file_metadata,
 }

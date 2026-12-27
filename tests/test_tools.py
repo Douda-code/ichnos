@@ -46,7 +46,7 @@ def test_specs_are_valid_and_include_all_planned_tools() -> None:
     assert len(TOOLS) == len(set(TOOLS))
     assert {
         "live_processes", "live_connections", "startup_items", "scan_download_tags",
-        "hash_file", "signature_check", "yara_scan", "quarantine_file", "end_process",
+        "hash_file", "signature_check", "yara_scan", "file_metadata", "quarantine_file", "end_process",
     } <= set(TOOLS)
     for key, spec in TOOLS.items():
         assert key == spec.name
@@ -59,7 +59,7 @@ def test_specs_are_valid_and_include_all_planned_tools() -> None:
         assert all(param.type in {"str", "int", "float", "datetime"} for param in spec.params)
     assert all(TOOLS[name].implemented for name in (
         "live_processes", "live_connections", "startup_items",
-        "scan_download_tags", "hash_file", "signature_check", "yara_scan",
+        "scan_download_tags", "hash_file", "signature_check", "yara_scan", "file_metadata",
     ))
     assert all(not TOOLS[name].implemented for name in (
         "quarantine_file", "end_process",

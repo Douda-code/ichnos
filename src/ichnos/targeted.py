@@ -286,6 +286,7 @@ def build_targeted_event(data: dict[str, object]) -> Event:
         "rule_file",
         "match_count",
         "matches",
+        "metadata",
     ):
         if key in data and data[key] is not None:
             details[key] = data[key]
