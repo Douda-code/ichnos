@@ -84,26 +84,26 @@ def _parser() -> argparse.ArgumentParser:
         help="also print the chronological timeline of recorded events",
     )
 
-    protocol = commands.add_parser(
-        "protocol",
-        help="run the regular evidence check (collection is included) or list protocols",
-    )
-    protocol_commands = protocol.add_subparsers(dest="protocol_action", required=True, parser_class=_ArgumentParser)
-    protocol_list = protocol_commands.add_parser("list", help="list protocol stages and internal subprotocols")
-    _add_common_options(protocol_list)
-    protocol_run = protocol_commands.add_parser(
+    run = commands.add_parser(
         "run",
         help="collect configured local evidence and run deterministic checks",
-        description="Run the regular protocol. Collection is included; no separate 'ichnos collect' step is needed.",
+        description="Run the standard evidence check. Collection is included; no separate 'ichnos collect' step is needed.",
     )
-    _add_common_options(protocol_run)
-    protocol_run.add_argument("name", choices=tuple(PROTOCOLS), help="registered protocol name")
-    protocol_run.add_argument(
+    _add_common_options(run)
+    run.add_argument(
         "--hours",
         type=_protocol_hours,
         default=PROTOCOLS["regular"].default_hours,
         help=f"UTC lookback window in hours (default: {PROTOCOLS['regular'].default_hours}; maximum: {MAX_PROTOCOL_HOURS})",
     )
+
+    protocol = commands.add_parser(
+        "protocol",
+        help="list deterministic evidence protocol stages for debugging",
+    )
+    protocol_commands = protocol.add_subparsers(dest="protocol_action", required=True, parser_class=_ArgumentParser)
+    protocol_list = protocol_commands.add_parser("list", help="list protocol stages and internal subprotocols")
+    _add_common_options(protocol_list)
 
     ask = commands.add_parser(
         "ask",
@@ -334,9 +334,7 @@ def _run_protocol_list() -> int:
     return 0
 
 
-def _run_protocol(settings: Settings, name: str, hours: int) -> int:
-    if name != "regular":
-        raise ValueError(f"protocol {name!r} is not registered")
+def _run_protocol(settings: Settings, hours: int) -> int:
     db_path = _prepare_database(settings)
     with SQLiteStore(str(db_path)) as store:
         result = run_regular_protocol(
@@ -692,11 +690,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_report(settings, args.days)
         if args.command == "investigate":
             return _run_investigate(settings, args.days, args.timeline)
+        if args.command == "run":
+            return _run_protocol(settings, args.hours)
         if args.command == "protocol":
             if args.protocol_action == "list":
                 return _run_protocol_list()
-            if args.protocol_action == "run":
-                return _run_protocol(settings, args.name, args.hours)
         if args.command == "ask":
             return _run_ask(settings, args.question, args.days, args.allow_ai)
         if args.command == "status":

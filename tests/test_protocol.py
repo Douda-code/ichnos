@@ -191,7 +191,7 @@ def test_finding_after_clean_run_is_classified_as_new(tmp_path: Path) -> None:
 
 def test_incompatible_snapshot_scopes_are_not_compared() -> None:
     current = {
-        "schema_version": 1,
+        "schema_version": 2,
         "machine_identity": "host-a",
         "database_identity": "db-a",
         "window_hours": 168,
@@ -303,7 +303,7 @@ def test_integrity_failure_blocks_collection_and_evidence_queries(tmp_path: Path
         result = run_regular_protocol(
             store,
             settings,
-            days=1,
+            hours=1,
             now=NOW,
             state_path=tmp_path / "state.json",
             database_identity="db",
@@ -410,12 +410,13 @@ def test_protocol_cli_lists_help_and_runs_with_internal_collection(tmp_path: Pat
     assert listing["protocols"][0]["result_schema_version"] == 2
     assert listing["protocols"][0]["default_hours"] == 1
     with pytest.raises(SystemExit) as help_exit:
-        main(["protocol", "run", "--help"])
+        main(["run", "--help"])
     assert help_exit.value.code == 0
     help_text = capsys.readouterr().out
     assert "--hours" in help_text
     assert "Collection is included" in help_text
     assert "--days" not in help_text
+    assert "regular" not in help_text
 
     database = tmp_path / "events.db"
     collection_calls = []
@@ -425,10 +426,7 @@ def test_protocol_cli_lists_help_and_runs_with_internal_collection(tmp_path: Pat
         return {}
 
     monkeypatch.setattr(protocol, "ingest_all", collect)
-    assert main([
-        "protocol", "run", "regular",
-        "--db", str(database), "--config", str(config),
-    ]) == 0
+    assert main(["run", "--db", str(database), "--config", str(config)]) == 0
     output = json.loads(capsys.readouterr().out)
     assert len(collection_calls) == 1
     assert output["hours"] == 1
@@ -439,7 +437,11 @@ def test_protocol_cli_lists_help_and_runs_with_internal_collection(tmp_path: Pat
     assert output["integrity_ok"] is True
 
     assert main([
-        "protocol", "run", "regular", "--hours", str(MAX_PROTOCOL_HOURS + 1),
+        "protocol", "run", "regular", "--hours", "1",
+        "--db", str(database), "--config", str(config),
+    ]) == 1
+    assert main([
+        "run", "--hours", str(MAX_PROTOCOL_HOURS + 1),
         "--db", str(database), "--config", str(config),
     ]) == 1
 

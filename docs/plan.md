@@ -6,7 +6,7 @@ DECISION: Ichnos aims to answer “What happened on my device?” for non-expert
 
 DECISION: Ichnos is an evidence-led investigation assistant. It is not an antivirus or a full endpoint detection and response (EDR) product. It does not continuously prevent threats, and it must never conclude that a device is safe or that an event is malicious on its own. Its answer should describe recorded facts, their limits, and useful next steps. “Insufficient evidence” is a valid outcome.
 
-VERIFIED (code: `src/ichnos/`, `docs/status.md`): the implementation collects selected Sysmon, Defender, Windows log-clear and opt-in WFP records; also scans Zone.Identifier metadata, enumerates services/tasks, captures opt-in live snapshots, and performs named-file hash/signature/YARA analysis. It stores and queries evidence, runs deterministic findings/reports, and audits permission-gated tools. The deterministic `regular` protocol is the primary on-demand investigation interface. The existing AI boundary remains separate and deferred from protocol execution; continuous monitoring and state-changing response remain unimplemented.
+VERIFIED (code: `src/ichnos/`, `docs/status.md`): the implementation collects selected Sysmon, Defender, Windows log-clear and opt-in WFP records; also scans Zone.Identifier metadata, enumerates services/tasks, captures opt-in live snapshots, and performs named-file hash/signature/YARA analysis. It stores and queries evidence, runs deterministic findings/reports, and audits permission-gated tools. `ichnos run` is the primary on-demand investigation interface. The existing AI boundary remains separate and deferred from protocol execution; continuous monitoring and state-changing response remain unimplemented.
 
 ## 2. Principles
 
@@ -27,7 +27,7 @@ VERIFIED (code: `src/ichnos/`, `docs/status.md`): the implementation collects se
 - VERIFIED (code: `src/ichnos/collectors/`): selected Sysmon IDs `1–5,8,10–16,19–23,25,26,255`; Defender `1116,1117,5007`; Windows log-clear `1102/104`; PowerShell 4104; Security `4624/4625/4688/4697/4698/4720/4732`; System 7045; and opt-in WFP `5156/5154` collectors exist. Collection remains dependent on host policy/configuration and retained logs.
 - VERIFIED (code: `src/ichnos/ingest.py`, `coverage.py`, `store/sqlite_store.py`): per-source collection results persist bounded retention-query metadata, actual observed record/time bounds, known Sysmon rule-group mappings and policy state in the collection-run hash chain. Retention or policy query failures remain explicitly unknown; config identity does not prove configured event coverage.
 - VERIFIED (code: `src/ichnos/findings/`, `playbooks/`): deterministic findings, coverage caveats, sanitized reports, provenance/date-backed baseline entries, typed evidence relations, burst grouping and scenario scoring are implemented. `facts.py` emits conservative file/process/endpoint/account/persistence relations; it does not perform broad identity resolution.
-- VERIFIED (code: `src/ichnos/protocol.py`, `cli.py`): `ichnos protocol list` and `ichnos protocol run regular [--days N]` provide a dependency-ordered, checkpointed deterministic protocol over existing bounded collectors, integrity/coverage gates, baseline/grouping, findings, and evidence-selected subprotocols. Local state comparison rejects incompatible source/configuration/coverage/host/database/window scopes. The protocol does not call AI, external adapters or state-changing tools.
+- VERIFIED (code: `src/ichnos/protocol.py`, `cli.py`): `ichnos run [--hours N]` (default 1 hour; collection included) provides a dependency-ordered, checkpointed deterministic check over existing bounded collectors, integrity/coverage gates, baseline/grouping, findings, and evidence-selected subprotocols. `ichnos protocol list` remains optional for debugging. Local state comparison rejects incompatible source/configuration/coverage/host/database/window scopes. The check does not call AI, external adapters or state-changing tools.
 - VERIFIED (code: `src/ichnos/live.py`, `targeted.py`, `tools/`, `cli.py`): opt-in live snapshots, bounded named-file analysis, L0–L3 policy descriptions, audit records and associated CLI commands exist. L3 response actions are planned/refused, not implemented.
 
 ### Kernel and pluggable roles
@@ -36,7 +36,7 @@ DECISION: organize Ichnos as a **deterministic local investigation kernel** surr
 
 - **Ichnos Kernel:** `SQLiteStore` (append-only, SHA-256 hash-chained events & audit log) + `Query` + `Coverage` + `Structured Evidence Graph` + `Policy/Audit Gate` + `Command/Control Interface`.
 - **Data Fetchers:** Recorded Windows event-log collectors, retroactive disk/browser artifact parsers, offline bundle importers, and live `L1` state snapshots. All fetchers emit normalized, provenance-tagged records without interpreting them.
-- **Investigators:** Deterministic rules/playbooks (`L0`) composed by the on-demand regular protocol. Optional bounded AI agents remain a separate, deferred interface; protocols do not call them.
+- **Investigators:** Deterministic rules/playbooks (`L0`) composed by `ichnos run`. Optional bounded AI agents remain a separate, deferred interface; protocols do not call them.
 - **Third-Party Tool Adapters:** Narrow, Ichnos-owned wrappers (`L1`/`L2`) for external tools (`Wireshark`/`tshark`, `Nmap`, file metadata extractors, YARA) with named-target scoping, timeouts, output caps, untrusted-text sanitization, and external-CLI isolation so third-party licenses and failures stay outside the core.
 - **Live Detector & Lockdown Responder:** An opt-in continuous watcher (`Protective Mode`) plus reversible, user-approved `L3` containment actions with rollback manifests.
 
@@ -207,7 +207,7 @@ DECISION: put capabilities behind Ichnos-owned interfaces; do not make external 
 DECISION: expose all kernel capabilities through a unified CLI (and optional interactive shell or loopback-only local UI later) so users can ask questions, activate watchers/tools, and inspect results consistently:
 
 - **Fetch & Offline Ingest:** `ichnos collect` (live host) and `ichnos collect-offline <bundle_dir>` (air-gapped/exported artifacts).
-- **Investigate & Ask:** `ichnos protocol list`, `ichnos protocol run regular [--days N]`, `ichnos investigate [--days N] [--timeline]`, and the separate opt-in `ichnos ask "<question>"` boundary.
+- **Investigate & Ask:** `ichnos run [--hours N]` (collection included), optional `ichnos protocol list`, `ichnos investigate [--days N] [--timeline]`, and the separate opt-in `ichnos ask "<question>"` boundary.
 - **Live Snapshots & Tools:** `ichnos snapshot --allow-live`, `ichnos tool <name> ...`, `ichnos tools`, and `ichnos audit`.
 - **Live Detector & Lockdown:** `ichnos watch start|stop|status` (notify-only Protective Mode) and `ichnos lockdown enable|status|revert` (explicitly confirmed, reversible `L3` containment).
 - **Optional Local UI (later):** Loopback-only (`127.0.0.1`, zero external listening ports) web/desktop frontend calling the same kernel API.

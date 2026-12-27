@@ -596,7 +596,7 @@ def _result(
 ) -> ProtocolResult:
     return ProtocolResult(
         schema_version=REGULAR_PROTOCOL.result_schema_version,
-        protocol="regular",
+        protocol=REGULAR_PROTOCOL.name,
         classification=classification,
         partial=partial,
         started_at=started_at,
