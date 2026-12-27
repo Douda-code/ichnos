@@ -5,7 +5,11 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from ichnos.collectors.scheduled_tasks import parse_scheduled_tasks_xml, read_scheduled_task_events
+from ichnos.collectors.scheduled_tasks import (
+    _decode_output,
+    parse_scheduled_tasks_xml,
+    read_scheduled_task_events,
+)
 from ichnos.ingest import ingest_scheduled_tasks
 from ichnos.store.sqlite_store import SQLiteStore
 
@@ -131,3 +135,30 @@ def test_read_scheduled_tasks_decodes_utf16_and_deduplicates_on_ingest() -> None
         second_run = ingest_scheduled_tasks(store)
     assert first_run.inserted == 2 and first_run.duplicates == 0 and first_run.scanned == 2
     assert second_run.inserted == 0 and second_run.duplicates == 2
+
+
+def test_scheduled_task_output_decoding_is_explicit_for_utf8_and_utf16() -> None:
+    text = "<Tasks><Name>café</Name></Tasks>"
+    assert _decode_output(text.encode("utf-8"), "utf-8") == text
+    assert _decode_output(text.encode("utf-16"), "mbcs") == text
+
+
+def test_scheduled_task_state_snapshots_retain_prior_observation() -> None:
+    first, _ = parse_scheduled_tasks_xml(
+        _TASKS_XML,
+        host="HOST1",
+        observed_at=NOW,
+    )
+    changed_xml = _TASKS_XML.replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>")
+    later, _ = parse_scheduled_tasks_xml(
+        changed_xml,
+        host="HOST1",
+        observed_at=NOW.replace(second=1),
+    )
+    first_task = next(event for event in first if event.details["task_name"] == r"\Updater\Check")
+    later_task = next(event for event in later if event.details["task_name"] == r"\Updater\Check")
+
+    assert first_task.details["enabled"] == "true"
+    assert later_task.details["enabled"] == "false"
+    with SQLiteStore() as store:
+        assert store.add_new([first_task, later_task]) == (2, 0)

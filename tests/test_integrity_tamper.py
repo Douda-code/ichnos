@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -149,6 +151,36 @@ def test_tamper_scenario_detects_deleted_event_injected_row_and_audit_tamper(tmp
         assert audit_check.ok is False
         assert "payload hash mismatch" in (audit_check.reason or "")
         assert store.verify_integrity().ok is False
+
+
+def test_overlapping_database_writers_preserve_one_valid_event_chain(tmp_path) -> None:
+    db = tmp_path / "overlapping-writers.db"
+    with SQLiteStore(str(db)):
+        pass
+    start = threading.Barrier(2)
+
+    def write_batch(prefix: str) -> None:
+        with SQLiteStore(str(db)) as store:
+            batch = [_ev(f"{prefix}-{index}", index) for index in range(40)]
+            start.wait(timeout=5)
+            store.add_many(batch)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(write_batch, prefix) for prefix in ("left", "right")]
+        for future in futures:
+            future.result(timeout=15)
+
+    with SQLiteStore(str(db)) as store:
+        report = store.verify_integrity()
+        assert report.ok
+        assert report.events.checked == 80
+        sequences = [
+            row[0]
+            for row in store._conn.execute(
+                "SELECT chain_seq FROM events ORDER BY chain_seq"
+            ).fetchall()
+        ]
+        assert sequences == list(range(1, 81))
 
 
 def test_legacy_db_without_chain_columns_migrates_and_marks_unverified(tmp_path) -> None:
@@ -358,6 +390,12 @@ def test_trusted_external_checkpoint_detects_tamper_and_tail_truncation(tmp_path
         assert verified is True
         assert "verified" in reason
 
+    with SQLiteStore(str(db)) as store:
+        store.add(_ev("e3", 3))
+        verified, reason = store.verify_trusted_export(checkpoint, key_file.read_bytes())
+        assert verified is True
+        assert "prefix verified" in reason
+
     checkpoint_text = checkpoint.read_text(encoding="utf-8")
     checkpoint.write_text(checkpoint_text.replace('"event_count": 2', '"event_count": 999'), encoding="utf-8")
     with SQLiteStore(str(db)) as store:
@@ -373,3 +411,30 @@ def test_trusted_external_checkpoint_detects_tamper_and_tail_truncation(tmp_path
         verified, reason = store.verify_trusted_export(checkpoint, key_file.read_bytes())
         assert verified is False
         assert "live database integrity failure" in reason or "event" in reason
+
+
+def test_external_checkpoint_rejects_different_prefix_and_tail_truncation(tmp_path) -> None:
+    key = b"external-checkpoint-key"
+    checkpoint = tmp_path / "prefix.json"
+    source_db = tmp_path / "source.db"
+    with SQLiteStore(str(source_db)) as source:
+        source.add(_ev("source-event", 1))
+        source.create_trusted_export(checkpoint, key)
+
+    different_db = tmp_path / "different.db"
+    with SQLiteStore(str(different_db)) as different:
+        different.add(_ev("different-event", 1))
+        verified, reason = different.verify_trusted_export(checkpoint, key)
+        assert not verified
+        assert "prefix mismatch" in reason
+
+    truncated_db = tmp_path / "truncated.db"
+    with SQLiteStore(str(truncated_db)) as truncated:
+        truncated.add_many([_ev("first", 1), _ev("tail", 2)])
+        truncated.create_trusted_export(checkpoint, key)
+    with sqlite3.connect(truncated_db) as connection:
+        connection.execute("DELETE FROM events WHERE event_id = 'tail'")
+    with SQLiteStore(str(truncated_db)) as truncated:
+        verified, reason = truncated.verify_trusted_export(checkpoint, key)
+        assert not verified
+        assert "ahead of the live event chain" in reason

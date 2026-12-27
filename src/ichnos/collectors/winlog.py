@@ -6,9 +6,11 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 from ichnos.collectors.defender import _parse_defender_system_time
+from ichnos.collectors.eventlog import _event_record_id, _record_id_filter
 from ichnos.collectors.sysmon import ReadResult, _require, _split_event_xml
 from ichnos.sanitize import bound_raw_evidence, clean_text
 from ichnos.schema.event import Event
+from ichnos.windows import system_tool_path
 
 _NS = "http://schemas.microsoft.com/win/2004/08/events/event"
 _T = f"{{{_NS}}}"
@@ -97,20 +99,26 @@ def parse_winlog_xml(xml: str) -> Event | None:
     )
 
 
-def read_winlog_events(max_events: int = 500, encoding: str = "mbcs") -> ReadResult:
+def read_winlog_events(
+    max_events: int = 500,
+    encoding: str = "mbcs",
+    bookmarks: dict[str, int] | None = None,
+) -> ReadResult:
     events: list[Event] = []
     unsupported = 0
     malformed: list[str] = []
     channel_counts: dict[str, int] = {}
     channel_errors: list[str] = []
+    observed_bookmarks: dict[str, int] = {}
+    bookmarks = bookmarks or {}
     for channel, event_id in _CHANNELS:
         args = [
-            "wevtutil",
+            system_tool_path("wevtutil"),
             "qe",
             channel,
-            f"/q:*[System[(EventID={event_id})]]",
+            f"/q:{_record_id_filter(f'EventID={event_id}', bookmarks.get(channel, 0))}",
             "/f:xml",
-            "/rd:true",
+            "/rd:false",
             f"/c:{max_events}",
         ]
         try:
@@ -145,16 +153,22 @@ def read_winlog_events(max_events: int = 500, encoding: str = "mbcs") -> ReadRes
 
         chunks = _split_event_xml(proc.stdout)
         channel_counts[channel] = len(chunks)
+        bookmark = bookmarks.get(channel, 0)
         for chunk in chunks:
+            record_id = _event_record_id(chunk)
             try:
                 parsed = parse_winlog_xml(chunk)
             except ValueError as exc:
                 malformed.append(clean_text(str(exc), 200))
-                continue
+                break
+            if record_id is not None:
+                bookmark = record_id
             if parsed is None:
                 unsupported += 1
                 continue
             events.append(parsed)
+        if bookmark > bookmarks.get(channel, 0):
+            observed_bookmarks[channel] = bookmark
     return ReadResult(
         events=events,
         unsupported=unsupported,
@@ -164,6 +178,7 @@ def read_winlog_events(max_events: int = 500, encoding: str = "mbcs") -> ReadRes
             "event_limit_per_channel": max_events,
             "limit_reached": any(count >= max_events for count in channel_counts.values()),
             "channel_errors": channel_errors,
+            "bookmarks": observed_bookmarks,
         },
     )
 

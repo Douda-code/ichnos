@@ -123,3 +123,24 @@ def test_read_service_events_respects_max_events_and_deduplicates_on_ingest() ->
         second_run = ingest_services(store)
     assert first_run.inserted == 2 and first_run.duplicates == 0 and first_run.scanned == 2
     assert second_run.inserted == 0 and second_run.duplicates == 2
+
+
+def test_service_state_snapshots_preserve_point_in_time_history() -> None:
+    first = read_service_events(
+        service_iter=lambda: [_FakeService("ChangingSvc", status="running")],
+        now=lambda: NOW,
+    ).events[0]
+    later = read_service_events(
+        service_iter=lambda: [_FakeService("ChangingSvc", status="stopped")],
+        now=lambda: NOW.replace(second=1),
+    ).events[0]
+
+    assert first.details["status"] == "running"
+    assert later.details["status"] == "stopped"
+    assert first.event_id != later.event_id
+    with SQLiteStore() as store:
+        assert store.add_new([first, later]) == (2, 0)
+        assert [event.details["status"] for event in store.events_for_source("windows_services")] == [
+            "running",
+            "stopped",
+        ]

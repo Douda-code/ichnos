@@ -9,9 +9,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ichnos.collectors.eventlog import read_oldest_channel_record
+from ichnos.collectors.eventlog import _event_record_id, _record_id_filter
 from ichnos.collectors.sysmon import ReadResult, _T, _require, _split_event_xml
 from ichnos.sanitize import bound_raw_evidence, clean_text, normalize_image
 from ichnos.schema.event import Event
+from ichnos.windows import system_tool_path
 
 _SECURITY_POLICIES = {
     "Logon": "{0CCE9215-69AE-11D9-BED3-505054503030}",
@@ -170,29 +172,69 @@ def _parse_event(xml: str, *, expected_channel: str | None, source: str | None) 
     )
 
 
-def read_powershell_events(max_events: int = 500, encoding: str = "mbcs") -> ReadResult:
+def read_powershell_events(
+    max_events: int = 500,
+    encoding: str = "mbcs",
+    after_record_id: int = 0,
+) -> ReadResult:
     return _read_channel(
         "Microsoft-Windows-PowerShell/Operational",
         "4104",
         max_events=max_events,
         encoding=encoding,
+        after_record_id=after_record_id,
     )
 
 
-def read_security_events(max_events: int = 500, encoding: str = "mbcs") -> ReadResult:
+def read_security_events(
+    max_events: int = 500,
+    encoding: str = "mbcs",
+    after_record_id: int = 0,
+) -> ReadResult:
     event_ids = tuple(_SECURITY_CATEGORIES)
     predicate = " or ".join(f"EventID={event_id}" for event_id in event_ids)
-    return _read_channel("Security", predicate, max_events=max_events, encoding=encoding)
+    return _read_channel(
+        "Security",
+        predicate,
+        max_events=max_events,
+        encoding=encoding,
+        after_record_id=after_record_id,
+    )
 
 
-def read_system_events(max_events: int = 500, encoding: str = "mbcs") -> ReadResult:
-    return _read_channel("System", "7045", max_events=max_events, encoding=encoding)
+def read_system_events(
+    max_events: int = 500,
+    encoding: str = "mbcs",
+    after_record_id: int = 0,
+) -> ReadResult:
+    return _read_channel(
+        "System",
+        "7045",
+        max_events=max_events,
+        encoding=encoding,
+        after_record_id=after_record_id,
+    )
 
 
-def _read_channel(channel: str, event_filter: str, *, max_events: int, encoding: str) -> ReadResult:
+def _read_channel(
+    channel: str,
+    event_filter: str,
+    *,
+    max_events: int,
+    encoding: str,
+    after_record_id: int = 0,
+) -> ReadResult:
     try:
         proc = subprocess.run(
-            ["wevtutil", "qe", channel, f"/q:*[System[({event_filter})]]", "/f:xml", "/rd:true", f"/c:{max_events}"],
+            [
+                system_tool_path("wevtutil"),
+                "qe",
+                channel,
+                f"/q:{_record_id_filter(event_filter, after_record_id)}",
+                "/f:xml",
+                "/rd:false",
+                f"/c:{max_events}",
+            ],
             capture_output=True,
             text=True,
             encoding=encoding,
@@ -211,13 +253,17 @@ def _read_channel(channel: str, event_filter: str, *, max_events: int, encoding:
     malformed: list[str] = []
     unsupported = 0
     chunks = _split_event_xml(proc.stdout or "")
+    bookmark = after_record_id
     parser = parse_powershell_xml if channel.startswith("Microsoft-Windows-PowerShell") else parse_security_system_xml
     for chunk in chunks:
+        record_id = _event_record_id(chunk)
         try:
             event = parser(chunk)
         except ValueError as exc:
             malformed.append(clean_text(str(exc), 200))
-            continue
+            break
+        if record_id is not None:
+            bookmark = record_id
         if event is None:
             unsupported += 1
         else:
@@ -231,6 +277,7 @@ def _read_channel(channel: str, event_filter: str, *, max_events: int, encoding:
             "queried_record_count": len(chunks),
             "event_limit": max_events,
             "limit_reached": len(chunks) >= max_events,
+            "bookmarks": {channel: bookmark} if bookmark > after_record_id else {},
         },
     )
 
@@ -244,7 +291,7 @@ def collect_audit_policy_states(
     for name, guid in _SECURITY_POLICIES.items():
         try:
             proc = (runner or subprocess.run)(
-                ["auditpol", "/get", f"/subcategory:{guid}", "/r"],
+                [system_tool_path("auditpol"), "/get", f"/subcategory:{guid}", "/r"],
                 capture_output=True,
                 text=True,
                 encoding=encoding,
@@ -307,7 +354,7 @@ def source_metadata(source: str, *, encoding: str = "mbcs") -> dict[str, object]
 def _check_registry_policy(key: str, value_name: str, *, encoding: str) -> dict[str, object]:
     try:
         proc = subprocess.run(
-            ["reg", "query", key, "/v", value_name],
+            [system_tool_path("reg"), "query", key, "/v", value_name],
             capture_output=True,
             text=True,
             encoding=encoding,

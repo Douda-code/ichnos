@@ -20,6 +20,7 @@ from ichnos.collectors.wfp import (
 from ichnos.config import Settings
 from ichnos.ingest import ingest_all, ingest_wfp
 from ichnos.store.sqlite_store import SQLiteStore
+from ichnos.windows import system_tool_path
 
 _NS = 'xmlns="http://schemas.microsoft.com/win/2004/08/events/event"'
 
@@ -206,7 +207,7 @@ def test_read_wfp_events_enforces_opt_in_discloses_disabled_policy_and_ingests(t
     )
 
     def runner_disabled(cmd, **_kw):
-        if cmd[0] == "auditpol":
+        if cmd[0] == system_tool_path("auditpol"):
             return SimpleNamespace(
                 returncode=0,
                 stdout=(
@@ -223,7 +224,7 @@ def test_read_wfp_events_enforces_opt_in_discloses_disabled_policy_and_ingests(t
     assert any("disabled" in err for err in result.errors)
 
     def runner_timeout(cmd, **_kw):
-        if cmd[0] == "auditpol":
+        if cmd[0] == system_tool_path("auditpol"):
             return SimpleNamespace(returncode=5, stdout="", stderr="Access is denied")
         raise subprocess.TimeoutExpired(cmd, 30)
 

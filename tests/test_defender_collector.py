@@ -80,6 +80,14 @@ def test_defender_event1116_parse_full_mapping() -> None:
     assert "token=" not in "\n".join(ev.details.values())
 
 
+def test_defender_path_fallback_does_not_call_undefined_query_helper() -> None:
+    event = parse_defender_xml(
+        _wrap(1116, 43, _data("Path", " ; "))
+    )
+    assert event is not None
+    assert event.details["path"] == ";"
+
+
 def test_defender_event1117_parses_action_and_remediation_user() -> None:
     body = "\n".join(
         [

@@ -160,3 +160,78 @@ def test_cli_collect_prints_source_errors_and_continues(tmp_path: Path, capsys, 
     output = capsys.readouterr().out
     assert "sysmon: error: access denied" in output
     assert "defender: inserted=2 duplicates=1 unsupported=0 malformed=0" in output
+
+
+def test_cli_collect_fails_when_every_source_fails(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        "ichnos.cli.ingest_all",
+        lambda *_args: {"sysmon": "access denied", "defender": "service unavailable"},
+    )
+    config_path = tmp_path / "config.toml"
+    config_path.write_text('enabled_sources = ["sysmon", "defender"]\n', encoding="utf-8")
+
+    assert main(["collect", "--db", str(tmp_path / "collect.db"), "--config", str(config_path)]) == 1
+    assert "sysmon: error" in capsys.readouterr().out
+
+
+def test_cli_collect_stops_before_writing_when_integrity_preflight_fails(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    db_path = tmp_path / "tampered.db"
+    with SQLiteStore(str(db_path)) as store:
+        event = Event(
+            event_id="tampered-before-collect",
+            timestamp=datetime(2026, 12, 27, tzinfo=timezone.utc),
+            host="host",
+            source="sysmon",
+            source_event_id=1,
+            category="process_create",
+        )
+        store.add(event)
+        store._conn.execute(
+            "UPDATE events SET category = 'modified' WHERE event_id = ?",
+            (event.event_id,),
+        )
+        store._conn.commit()
+    called = False
+
+    def should_not_collect(*_args):
+        nonlocal called
+        called = True
+        return {}
+
+    monkeypatch.setattr("ichnos.cli.ingest_all", should_not_collect)
+    assert main(["collect", "--db", str(db_path)]) == 1
+    assert not called
+    assert "evidence integrity failure" in capsys.readouterr().err
+
+
+def test_quiet_ingest_records_collection_observation_interval(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setitem(
+        COLLECTORS,
+        "services",
+        CollectorSpec(
+            name="services",
+            description="quiet fixture",
+            requires_admin=False,
+            privacy_note="fixture",
+            ingest=lambda *_args: IngestReport(0, 0, 0, 0, []),
+        ),
+    )
+    settings = Settings(
+        data_dir=tmp_path,
+        db_path=tmp_path / "quiet.db",
+        downloads_root=None,
+        enabled_sources=("services",),
+    )
+
+    with SQLiteStore(str(settings.db_path)) as store:
+        results = ingest_all(store, settings)
+        run = store.collection_runs("windows_services", limit=1)[0]
+
+    assert isinstance(results["services"], IngestReport)
+    assert run["recording_start"] == run["started_at"]
+    assert run["recording_end"] == run["completed_at"]
+    assert run["recording_start"] <= run["recording_end"]

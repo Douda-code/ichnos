@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from ichnos.collectors.sysmon import ReadResult, _require, _split_event_xml
 from ichnos.sanitize import bound_raw_evidence, clean_text, strip_url_secrets
 from ichnos.schema.event import Event
+from ichnos.windows import system_tool_path
 
 _NS = "http://schemas.microsoft.com/win/2004/08/events/event"
 _T = f"{{{_NS}}}"
@@ -136,16 +137,20 @@ def parse_defender_xml(xml: str) -> Event | None:
 def read_defender_events(
     max_events: int = 1000,
     encoding: str = "mbcs",
+    after_record_id: int = 0,
 ) -> ReadResult:
+    from ichnos.collectors.eventlog import _event_record_id, _record_id_filter
+
     try:
         proc = subprocess.run(
             [
-                "wevtutil",
+                system_tool_path("wevtutil"),
                 "qe",
                 "Microsoft-Windows-Windows Defender/Operational",
+                f"/q:{_record_id_filter(None, after_record_id)}",
                 "/f:xml",
                 f"/c:{max_events}",
-                "/rd:true",
+                "/rd:false",
             ],
             capture_output=True,
             text=True,
@@ -164,12 +169,16 @@ def read_defender_events(
     unsupported = 0
     malformed: list[str] = []
     chunks = _split_event_xml(proc.stdout)
+    bookmark = after_record_id
     for chunk in chunks:
+        record_id = _event_record_id(chunk)
         try:
             parsed = parse_defender_xml(chunk)
         except ValueError as exc:
             malformed.append(clean_text(str(exc), 200))
-            continue
+            break
+        if record_id is not None:
+            bookmark = record_id
         if parsed is None:
             unsupported += 1
             continue
@@ -182,6 +191,11 @@ def read_defender_events(
             "queried_record_count": len(chunks),
             "event_limit": max_events,
             "limit_reached": len(chunks) >= max_events,
+            "bookmarks": (
+                {"Microsoft-Windows-Windows Defender/Operational": bookmark}
+                if bookmark > after_record_id
+                else {}
+            ),
         },
     )
 
@@ -229,7 +243,8 @@ def _parse_path_details(path_text: str) -> tuple[int | None, dict[str, str]]:
 
     items = [item.strip() for item in path_text.split(";") if item.strip()]
     if not items:
-        return pid, {"path": _strip_query_fragment(path_text)[:500]}
+        cleaned, _ = strip_url_secrets(path_text)
+        return pid, {"path": cleaned[:500]}
 
     matched = False
     for item in items:

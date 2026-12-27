@@ -233,6 +233,49 @@ def test_successful_run_without_a_recording_interval_is_distinguished() -> None:
     assert any("ran successfully during the window" in reason for reason in result.reasons)
 
 
+def test_quiet_successful_collection_uses_observed_interval_without_event_span() -> None:
+    start = BASE
+    end = BASE + timedelta(minutes=1)
+    report = _report(
+        [],
+        start=start,
+        end=end,
+        runs=[("windows_services", start, end, "success")],
+    )
+    source = _source(report, "windows_services")
+    assert source.events_in_window == 0
+    assert source.status == "covered"
+    assert source.recording_intervals == ((start, end),)
+
+
+def test_known_empty_event_log_is_not_partial_only_for_lack_of_records() -> None:
+    start = BASE
+    end = BASE + timedelta(minutes=1)
+    with SQLiteStore(":memory:") as store:
+        store.record_collection_run(
+            source="windows_eventlog",
+            collected_at=start,
+            started_at=start,
+            completed_at=end,
+            oldest_available=None,
+            newest_available=None,
+            recording_start=start,
+            recording_end=end,
+            config_hash=None,
+            inserted=0,
+            duplicates=0,
+            source_metadata={
+                "retention": {"channel": "Security", "status": "empty"},
+            },
+        )
+        report = coverage_for_window(Query(store), start, end)
+
+    source = _source(report, "windows_eventlog")
+    assert source.events_in_window == 0
+    assert source.status == "covered"
+    assert any("found no retained records" in reason for reason in source.reasons)
+
+
 def test_failed_collection_run_and_silent_interval_gap_are_not_covered() -> None:
     failed = _report(
         _sysmon_brackets(),

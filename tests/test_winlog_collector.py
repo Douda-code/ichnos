@@ -9,6 +9,7 @@ from ichnos.collectors.sysmon import ReadResult
 from ichnos.ingest import IngestReport, ingest_winlog
 from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
+from ichnos.windows import system_tool_path
 from datetime import datetime, timezone
 
 _NS = 'xmlns="http://schemas.microsoft.com/win/2004/08/events/event"'
@@ -141,12 +142,14 @@ def test_reader_runs_both_exact_queries_and_keeps_success_when_other_fails() -> 
     assert result.events[0].source_event_id == 104
     assert result.malformed == ["Security: Access is denied"]
     assert run.call_args_list[0].args[0] == [
-        "wevtutil", "qe", "Security", "/q:*[System[(EventID=1102)]]",
-        "/f:xml", "/rd:true", "/c:25",
+        system_tool_path("wevtutil"), "qe", "Security",
+        "/q:*[System[(EventID=1102) and EventRecordID > 0]]",
+        "/f:xml", "/rd:false", "/c:25",
     ]
     assert run.call_args_list[1].args[0] == [
-        "wevtutil", "qe", "System", "/q:*[System[(EventID=104)]]",
-        "/f:xml", "/rd:true", "/c:25",
+        system_tool_path("wevtutil"), "qe", "System",
+        "/q:*[System[(EventID=104) and EventRecordID > 0]]",
+        "/f:xml", "/rd:false", "/c:25",
     ]
     for call in run.call_args_list:
         assert call.kwargs["shell"] is False

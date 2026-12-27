@@ -40,8 +40,11 @@ def _safe_sidecar(path: Path) -> None:
         or not stat.S_ISREG(info.st_mode)
     ):
         raise ValueError("Chromium database sidecars must be regular files")
-    if path.name.endswith("-wal") and info.st_size and not path.with_name(path.name[:-4] + "-shm").is_file():
-        raise ValueError("Chromium database has a WAL without its shared-memory sidecar")
+    if path.name.endswith("-wal") and info.st_size:
+        with path.open("rb") as stream:
+            magic = stream.read(4)
+        if magic not in {b"\x37\x7f\x06\x82", b"\x37\x7f\x06\x83"}:
+            raise ValueError("Chromium database WAL sidecar has an invalid header")
 
 
 def _as_utc(value: object) -> datetime | None:

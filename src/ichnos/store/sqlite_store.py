@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
+from typing import Iterator
 
 from ichnos.integrity import (
     GENESIS_HASH,
@@ -99,14 +102,48 @@ _COLS = (
 _SELECT = "SELECT " + _COLS + " FROM events"
 _SELECT_CHAIN = "SELECT " + _COLS + ", chain_seq, prev_hash, entry_hash FROM events"
 
+
+_LOCKS_GUARD = threading.Lock()
+_COLLECTION_LOCKS: dict[str, threading.RLock] = {}
+
+
 class SQLiteStore:
     def __init__(self, path: str = ":memory:") -> None:
-        self._conn = sqlite3.connect(path)
+        self.path = path
+        self._conn = sqlite3.connect(path, timeout=30.0)
+        self._conn.execute("PRAGMA busy_timeout = 30000")
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._ensure_event_chain_columns()
         self._ensure_collection_run_columns()
         ensure_audit_table(self._conn)
+        lock_key = (
+            str(Path(path).expanduser().resolve())
+            if path != ":memory:"
+            else f":memory:{id(self)}"
+        )
+        with _LOCKS_GUARD:
+            self._collection_lock = _COLLECTION_LOCKS.setdefault(
+                lock_key, threading.RLock()
+            )
+        self._integrity_cache: tuple[tuple[int, int], IntegrityReport] | None = None
+
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self._conn.rollback()
+            raise
+        else:
+            self._conn.commit()
+
+    @contextmanager
+    def collection_lock(self) -> Iterator[None]:
+        """Serialize collection runs sharing this database in this process."""
+        with self._collection_lock:
+            yield
 
     def _ensure_event_chain_columns(self) -> None:
         existing = {
@@ -166,7 +203,7 @@ class SQLiteStore:
         return int(row["chain_seq"]), str(row["entry_hash"])
 
     def add(self, event: Event) -> None:
-        with self._conn:
+        with self._write_transaction():
             seq, prev_hash = self._event_chain_tip()
             next_seq = seq + 1
             entry_hash = compute_chain_hash(prev_hash, canonical_event_payload(event))
@@ -176,7 +213,7 @@ class SQLiteStore:
             )
 
     def add_many(self, events: list[Event]) -> None:
-        with self._conn:
+        with self._write_transaction():
             seq, prev_hash = self._event_chain_tip()
             rows: list[tuple[object, ...]] = []
             for event in events:
@@ -196,7 +233,7 @@ class SQLiteStore:
         Returns the number of rows inserted and the number of duplicates ignored.
         """
         inserted = 0
-        with self._conn:
+        with self._write_transaction():
             seq, prev_hash = self._event_chain_tip()
             for event in events:
                 next_seq = seq + 1
@@ -335,7 +372,7 @@ class SQLiteStore:
         error_val = str(entry["error"]) if entry.get("error") is not None else None
         count_val = int(entry["result_count"])  # type: ignore[arg-type]
 
-        with self._conn:
+        with self._write_transaction():
             last = self._conn.execute(
                 "SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1"
             ).fetchone()
@@ -614,11 +651,17 @@ class SQLiteStore:
 
     def verify_integrity(self) -> IntegrityReport:
         """Verify event, audit, and collection-run hash chains."""
+        cache_key = (
+            int(self._conn.execute("SELECT total_changes()").fetchone()[0]),
+            int(self._conn.execute("PRAGMA data_version").fetchone()[0]),
+        )
+        if self._integrity_cache is not None and self._integrity_cache[0] == cache_key:
+            return self._integrity_cache[1]
         events = self.verify_event_chain()
         audit = self.verify_audit_chain()
         collection_runs = self.verify_collection_run_chain()
         if events.ok and audit.ok and collection_runs.ok:
-            return IntegrityReport(
+            report = IntegrityReport(
                 ok=True,
                 events=events,
                 audit=audit,
@@ -628,6 +671,8 @@ class SQLiteStore:
                     f"{collection_runs.checked} collection runs)"
                 ),
             )
+            self._integrity_cache = (cache_key, report)
+            return report
         issues: list[str] = []
         if not events.ok:
             issues.append(f"events chain failed ({events.reason} at {events.broken_id})")
@@ -637,13 +682,15 @@ class SQLiteStore:
             issues.append(
                 f"collection-run chain failed ({collection_runs.reason} at {collection_runs.broken_id})"
             )
-        return IntegrityReport(
+        report = IntegrityReport(
             ok=False,
             events=events,
             audit=audit,
             collection_runs=collection_runs,
             summary="; ".join(issues),
         )
+        self._integrity_cache = (cache_key, report)
+        return report
 
     def require_integrity(self) -> None:
         """Raise an explicit error unless every protected record chain is valid."""
@@ -672,7 +719,7 @@ class SQLiteStore:
         return document
 
     def verify_trusted_export(self, path: str | Path, key: str | bytes) -> tuple[bool, str]:
-        """Verify an external export signature, then compare its tips to the live database."""
+        """Verify an external HMAC checkpoint against a verified live-chain prefix."""
         try:
             document = json.loads(Path(path).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
@@ -685,22 +732,33 @@ class SQLiteStore:
         report = self.verify_integrity()
         if not report.ok:
             return False, f"live database integrity failure: {report.summary}"
-        mismatches: list[str] = []
-        if int(document["event_count"]) != report.events.checked:
-            mismatches.append("event count")
-        if document["event_head"] != report.events.head_hash:
-            mismatches.append("event tail")
-        if int(document["audit_count"]) != report.audit.checked:
-            mismatches.append("audit count")
-        if document["audit_head"] != report.audit.head_hash:
-            mismatches.append("audit tail")
-        if int(document["collection_count"]) != report.collection_runs.checked:
-            mismatches.append("collection-run count")
-        if document["collection_head"] != report.collection_runs.head_hash:
-            mismatches.append("collection-run tail")
-        if mismatches:
-            return False, "trusted export mismatch: " + ", ".join(mismatches)
-        return True, "trusted export and live database verified"
+        chains = (
+            ("event", "events", "chain_seq", report.events, "event_count", "event_head"),
+            ("audit", "audit_log", "id", report.audit, "audit_count", "audit_head"),
+            (
+                "collection-run",
+                "collection_runs",
+                "id",
+                report.collection_runs,
+                "collection_count",
+                "collection_head",
+            ),
+        )
+        for label, table, sequence, verified, count_key, head_key in chains:
+            count = int(document[count_key])
+            if count > verified.checked:
+                return False, f"trusted export is ahead of the live {label} chain"
+            if count == 0:
+                prefix_head = None
+            else:
+                row = self._conn.execute(
+                    f"SELECT entry_hash FROM {table} WHERE {sequence} = ?",
+                    (count,),
+                ).fetchone()
+                prefix_head = str(row["entry_hash"]) if row is not None else None
+            if document[head_key] != prefix_head:
+                return False, f"trusted export {label} prefix mismatch"
+        return True, "trusted export and live database prefix verified"
 
     # Explicit aliases for callers that prefer checkpoint/export terminology.
     def create_external_checkpoint(self, path: str | Path, key: str | bytes) -> dict[str, object]:
@@ -761,7 +819,7 @@ class SQLiteStore:
         run_status = status or ("failed" if normalized_errors else "success")
         if run_status not in {"success", "failed"}:
             raise ValueError("collection run status must be 'success' or 'failed'")
-        with self._conn:
+        with self._write_transaction():
             last = self._conn.execute(
                 "SELECT entry_hash FROM collection_runs ORDER BY id DESC LIMIT 1"
             ).fetchone()

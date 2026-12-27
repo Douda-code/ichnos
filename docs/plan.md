@@ -45,7 +45,7 @@ DECISION: organize Ichnos as a **deterministic local investigation kernel** surr
 - PARTIAL (Phase 2C): typed cross-source facts and exact burst grouping retain contributing event IDs and state uncertainty. Broad entity resolution across source-specific identifiers remains unimplemented.
 - PARTIAL (Phase 2C): source/file/process/PID/user query pivots are implemented; the `(user, timestamp)` and `(pid, timestamp)` indexes are supported by synthetic profiling. Other index candidates were not added. Representative-host profiling and more provenance-aware pivot behavior remain.
 - REMAINING: representative-host validation of Windows channel, audit-policy, retention-query and Sysmon rule-summary behavior; source configuration and permissions can still make coverage unknown or partial.
-- REMAINING: historical/offline artifact collectors and richer targeted file metadata.
+- PARTIAL: offline artifacts are supported through checksummed bundle v1, copied Chromium download imports, bounded PE/OOXML metadata, and Prefetch header validation only. Remaining formats and richer metadata are listed by evidence gap in [planphase2.md](planphase2.md).
 - PLANNED: optional AI only after deterministic scenario baselines; L3 responder last, disabled by default and reversible where possible.
 
 DECISION: Query is the only door into evidence for analysis, rules, and planning. The current playbook uses `Query`, but Python callers can still access `SQLiteStore` directly; enforce this boundary when adding the service/tool architecture.
@@ -74,7 +74,7 @@ Sysmon / Defender / Windows Security-System / PowerShell logs
 | Microsoft Defender Operational log | Recorded | Built | VERIFIED (code: `src/ichnos/collectors/defender.py`): IDs 1116, 1117, and 5007 are parsed. |
 | Security/System event logs | Recorded | Built (selected) | VERIFIED (code: `src/ichnos/collectors/winlog.py`, `windows_telemetry.py`): log clears 1102/104, Security 4624/4625/4688/4697/4698/4720/4732, System 7045, and Sysmon service/process state 4/5 are parsed. Security audit policy and channel access are read-only checked and disclosed. |
 | PowerShell Operational | Recorded | Built (selected) | VERIFIED (code: `src/ichnos/collectors/windows_telemetry.py`): 4104 script-block text and process/payload metadata are bounded; Script Block Logging policy and channel retention may be unknown or disabled. |
-| Browser download history | Leftover artifacts | Built (partial, offline only) | `collect-offline` verifies the copied bundle and reads fixture-tested Chromium download rows and redirect chains. URL credentials/query/fragment, visit URLs, page titles, and full destination paths are excluded. Visits and non-Chromium compatibility are not implemented or validated; history can be cleared. |
+| Browser download history | Leftover artifacts | Built (partial, offline only) | `collect-offline` verifies the copied bundle and reads fixture-tested Chromium download rows and redirect chains. URL credentials/query/fragment, visit URLs, page titles, and full destination paths are excluded. Visits and other-browser compatibility are not implemented or validated; history can be cleared. |
 | Startup entries, services, scheduled tasks; Prefetch and Amcache | Live snapshots / leftover artifacts | Partial | VERIFIED (code: `src/ichnos/live.py`, `collectors/services.py`, `collectors/scheduled_tasks.py`): current entries are enumerated read-only. `disk_artifacts.parse_prefetch_header` validates supported raw, uncompressed header fields only; it does not parse run times or file-body structures. LNK/Jump Lists, native WMI/BITS, Shimcache and Amcache remain unsupported. |
 | Copied evidence bundle | Offline artifacts | Built (v1) | `ichnos bundle create|verify` records host, collection time, source mtimes, parser versions, file inventory and SHA-256 checksums; import verifies inventory and hashes before reading. Checksums detect corruption, not a maliciously replaced manifest or source authenticity. |
 | Live processes and network connections with PID | Live snapshots | Built (L1) | VERIFIED (pkg: `psutil` 7.2.2, `BSD-3-Clause`; code: `src/ichnos/live.py`): wrapped behind Ichnos-owned L1 tools (`live_processes`, `live_connections`). Point-in-time only and does not replace retained event evidence. |
@@ -125,7 +125,7 @@ DECISION: design now, build later. Distinguish investigation (on demand, anchore
 | Zone.Identifier download tag scan | Leftover artifacts | Built (L1) | VERIFIED (code: `src/ichnos/collectors/download_tags.py`): bounded scanning of eligible files is implemented. A tag may be absent for incomplete downloads or removed; current scope is configuration-bounded. |
 | Security 5156 / 5154 Filtering Platform events | Recorded | Built (opt-in) | VERIFIED (code: `src/ichnos/collectors/wfp.py`, `src/ichnos/collectors/registry.py`): opt-in `filtering_platform` source parses 5156/5154 device paths, PIDs, addresses, ports, and protocols, discloses high-volume impact, checks `Filtering Platform Connection` audit policy, and provides prior-policy capture/restore helpers. |
 | Live snapshot (processes, connections with owning PID, listeners, startup entries) | Live snapshots | Built (L1) | VERIFIED (code: `src/ichnos/live.py`, `src/ichnos/tools/registry.py`): opt-in L1 tools (`granted_level >= 1` or `ichnos snapshot --allow-live`) return bounded, UTC-timestamped results and identify unavailable fields/sources. |
-| Browser history parser plugin | Leftover artifacts | Later | Optional and question-driven; history may be cleared. Chromium-family shared format is UNVERIFIED; Firefox may need a distinct adapter. |
+| Browser history beyond copied Chromium downloads | Leftover artifacts | Partial / future | Copied Chromium downloads and redirect chains are implemented offline. Visits, phishing-page context and other-browser schemas remain proposals; history may be cleared. See [planphase2.md](planphase2.md). |
 
 ### Open questions
 
@@ -253,9 +253,9 @@ Current code includes source-run/recording-interval coverage, oldest-retained ch
 ### Phase 2A — Telemetry and coverage foundation (implemented)
 
 1. Sysmon IDs 2 and 14 have bounded field mappings and fixtures; unsupported-ID reporting remains in place.
-2. Add bounded PowerShell 4104 and selected Security/System event sources; read channel/audit-policy state without changing policy and surface missing or unknown coverage.
+2. Added bounded PowerShell 4104 and selected Security/System event sources; these read channel/audit-policy state without changing policy and surface missing or unknown coverage.
 3. Persist oldest-retained event-log record metadata, event observation bounds/counts, event-limit state and Sysmon rule-group mappings separately from config identity. A config hash is never treated as event coverage.
-4. Register each source, use its coverage in system-change findings, and test policy/retention coverage gaps. Host-specific policy, permissions and log wrap remain explicit limitations.
+4. Registered each source, used its coverage in system-change findings, and fixture-tested policy/retention gaps. Host-specific policy, permissions and log wrap remain explicit limitations.
 
 ### Phase 2B — Historical and offline context (implemented partial foundation)
 
@@ -276,6 +276,10 @@ Remaining: representative-host query profiling and broader scenario fixtures; va
 **Still deferred:** configured/live providers and their privacy/legal review, scenario-benchmarked answer quality, broader ask/shell/UI, notify-only watch, any state-changing response, encryption, native `EvtQuery`, signed packaging and installer validation. No AI component decides malicious intent or device safety. Each later capability requires separate consent, threat review and end-to-end validation.
 
 Done when: each phase's new source or capability has representative fixtures, required-coverage behavior, scenario answer keys, permission/audit coverage where applicable, and evidence-backed documentation.
+
+### Phase 4 — Deterministic regular protocol (implemented foundation)
+
+Implemented: the on-demand `ichnos run` flow composes existing bounded collection, pre/post collection integrity gates, coverage, normalization, baseline annotations, deterministic findings, internal evidence-triggered routes and conservative local snapshot comparison. Human output is concise; schema-v2 JSON retains detailed findings/checks and coverage. Dispatch does not invoke AI, external tools/providers or state-changing actions. Representative Windows-host validation, additional fixture-backed scenarios, snapshot protection and scheduling remain future work. See [protocols.md](protocols.md) for stage semantics and [scenarios.md](scenarios.md) for fixture criteria.
 
 ## 11. Risks and open questions
 
@@ -298,6 +302,6 @@ Documentation scope: `docs/status.md` records implementation, this file is the m
 ### Built vs. remaining gaps (synced with code)
 
 - IMPLEMENTED: Zone.Identifier download-tag scan (`src/ichnos/collectors/download_tags.py`, `scan_download_tags`), Sysmon IDs 4 & 5 (`src/ichnos/collectors/sysmon.py`), Security/System log-clear collectors 1102 & 104 (`src/ichnos/collectors/winlog.py`), services & scheduled tasks collectors (`src/ichnos/collectors/services.py`, `src/ichnos/collectors/scheduled_tasks.py`), opt-in Security 5156/5154 Filtering Platform collector (`src/ichnos/collectors/wfp.py`), source/file/process/PID/user query pivots, coverage-aware deterministic findings (including account/PowerShell source records), provenance-preserving typed evidence facts and burst groups (`src/ichnos/findings/facts.py`), provenance-backed baseline and scenario answer-key evaluation (`src/ichnos/findings/`, `docs/scenarios/`), SHA-256 event & audit hash chains + tamper scenario (`src/ichnos/integrity.py`, `tests/test_integrity_tamper.py`), L0/L1/L2 tool registry + audit log (`src/ichnos/tools/`, `src/ichnos/targeted.py`), and opt-in `psutil` + startup live snapshot (`src/ichnos/live.py`, `ichnos snapshot`).
-- IMPLEMENTED: Phase 2A selected telemetry, event-specific categories, bounded raw evidence, retained-log/policy coverage metadata, Sysmon ID 2/14 mappings, and tests are present. Phase 2B has a partial offline foundation; broad artifact parsing and external lookup remain incomplete. Phase 2C and Phase 3 remain proposals. See [status.md](status.md) and [forensic-gap-analysis.md](forensic-gap-analysis.md).
+- IMPLEMENTED: Phase 2A telemetry foundation and Phase 2B partial offline foundation are present; Phase 2C deterministic pivots/findings and Phase 4 regular-protocol foundation are also implemented as described in [status.md](status.md). Phase 3 has a disabled, no-network AI interface but remains separate from protocol execution; provider integration and response remain deferred. Unsupported evidence gaps and proposals are in [planphase2.md](planphase2.md) and [forensic-gap-analysis.md](forensic-gap-analysis.md).
 - VERIFIED (code: `src/ichnos/playbooks/detection.py`): browser network reporting groups by program filename and time, and states that it does not attribute a connection to an exact process instance or reveal the queried name.
-- Browser-history parsers remain in Phase 2 as optional plugins, in line with the system-first decision.
+- Regular protocol stages, boundaries, and current versus proposed subprotocols are documented in [protocols.md](protocols.md); fixture scenarios and their evidence limits are indexed in [scenarios.md](scenarios.md).

@@ -11,9 +11,11 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from ichnos.collectors.defender import _parse_defender_system_time
+from ichnos.collectors.eventlog import _event_record_id, _record_id_filter
 from ichnos.collectors.sysmon import _require, _split_event_xml
 from ichnos.sanitize import bound_raw_evidence, clean_text, normalize_image
 from ichnos.schema.event import Event
+from ichnos.windows import system_tool_path
 
 _NS = "http://schemas.microsoft.com/win/2004/08/events/event"
 _T = f"{{{_NS}}}"
@@ -63,6 +65,7 @@ class WfpReadResult:
     audit_policy: AuditPolicyState | None = None
     disclosure: str = WFP_HIGH_VOLUME_DISCLOSURE
     errors: list[str] = field(default_factory=list)
+    bookmarks: dict[str, int] = field(default_factory=dict)
 
 
 def parse_auditpol_csv(output: str) -> AuditPolicyState:
@@ -154,7 +157,7 @@ def check_wfp_audit_policy(
     run_cmd = runner or subprocess.run
     try:
         proc = run_cmd(
-            ["auditpol", "/get", f"/subcategory:{WFP_SUBCATEGORY_GUID}", "/r"],
+            [system_tool_path("auditpol"), "/get", f"/subcategory:{WFP_SUBCATEGORY_GUID}", "/r"],
             capture_output=True,
             text=True,
             encoding=encoding,
@@ -392,6 +395,7 @@ def read_wfp_events(
     opt_in: bool = False,
     encoding: str = "mbcs",
     runner: Callable[..., Any] | None = None,
+    after_record_id: int = 0,
 ) -> WfpReadResult:
     """Query Security 5156/5154 Filtering Platform events only when explicitly opted in."""
     if not opt_in:
@@ -406,12 +410,12 @@ def read_wfp_events(
     audit_state = check_wfp_audit_policy(runner=runner, encoding=encoding)
     run_cmd = runner or subprocess.run
     args = [
-        "wevtutil",
+        system_tool_path("wevtutil"),
         "qe",
         "Security",
-        "/q:*[System[(EventID=5156 or EventID=5154)]]",
+        f"/q:{_record_id_filter('EventID=5156 or EventID=5154', after_record_id)}",
         "/f:xml",
-        "/rd:true",
+        "/rd:false",
         f"/c:{max_events}",
     ]
     try:
@@ -452,12 +456,17 @@ def read_wfp_events(
     events: list[Event] = []
     unsupported = 0
     malformed: list[str] = []
-    for chunk in _split_event_xml(proc.stdout or ""):
+    chunks = _split_event_xml(proc.stdout or "")
+    bookmark = after_record_id
+    for chunk in chunks:
+        record_id = _event_record_id(chunk)
         try:
             parsed = parse_wfp_xml(chunk)
         except ValueError as exc:
             malformed.append(clean_text(str(exc), 200))
-            continue
+            break
+        if record_id is not None:
+            bookmark = record_id
         if parsed is None:
             unsupported += 1
             continue
@@ -477,4 +486,5 @@ def read_wfp_events(
         malformed=malformed,
         audit_policy=audit_state,
         errors=errors,
+        bookmarks={"Security": bookmark} if bookmark > after_record_id else {},
     )

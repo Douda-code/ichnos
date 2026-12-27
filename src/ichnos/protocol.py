@@ -186,7 +186,9 @@ _LIMITATIONS = (
     "Collection is bounded by configured collectors and max_events; operating-system permissions, source policy, retention, and sensor configuration can limit evidence.",
     "In-memory inspection and telemetry/artifact types without implemented collectors are not covered; copied Chromium support is limited to downloads and redirect chains.",
     "Subprotocol routing selects implemented checks only; it does not invoke AI, external plugins, network services, or state-changing tools.",
+    "The SQLite database is unencrypted and can contain sensitive raw evidence; hash chains detect inconsistent edits but do not prevent a complete rewrite.",
     "Local snapshots contain hashed host/database identities and finding fingerprints, not raw event content; snapshots are not encrypted or independently tamper-proof.",
+    "An external HMAC checkpoint is a shared-secret integrity check, not a public-key signature; keep its key and checkpoint outside the database.",
 )
 
 
@@ -259,6 +261,12 @@ def run_regular_protocol(
                 collection_errors.append(f"{name}: {result.unsupported} unsupported record(s)")
             if result.malformed_count:
                 collection_errors.append(f"{name}: {result.malformed_count} malformed record(s)")
+        collection_failed = bool(settings.enabled_sources) and not any(
+            isinstance(result, IngestReport) and not result.errors
+            for result in collection_results.values()
+        )
+        if collection_failed:
+            collection_errors.append("No configured collection source completed successfully.")
         partial = bool(collection_errors)
         summary = (
             f"Collected {len(collection_results)}/{len(settings.enabled_sources)} configured source(s); "
@@ -266,7 +274,7 @@ def run_regular_protocol(
         )
         stages.append(_checkpoint(
             "collect",
-            "partial" if collection_errors else "completed",
+            "failed" if collection_failed else ("partial" if collection_errors else "completed"),
             collection_start,
             summary,
             errors=tuple(collection_errors),

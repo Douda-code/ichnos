@@ -465,6 +465,31 @@ def test_protocol_cli_lists_help_and_runs_with_internal_collection(tmp_path: Pat
     ]) == 1
 
 
+def test_protocol_cli_returns_failure_when_all_configured_sources_fail(
+    tmp_path: Path,
+    capsys,
+    monkeypatch,
+) -> None:
+    config = tmp_path / "failed-sources.toml"
+    config.write_text(
+        f'data_dir = "{tmp_path.as_posix()}"\nenabled_sources = ["sysmon"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "ichnos.protocol.ingest_all",
+        lambda *_args: {"sysmon": "access denied"},
+    )
+
+    assert main(["run", "--config", str(config), "--json"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    collect = next(stage for stage in result["stages"] if stage["name"] == "collect")
+    assert collect["status"] == "failed"
+    assert any(
+        "No configured collection source completed successfully" in error
+        for error in collect["errors"]
+    )
+
+
 def test_concise_summary_shows_main_eicar_evidence_only() -> None:
     from types import SimpleNamespace
 

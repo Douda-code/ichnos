@@ -13,6 +13,7 @@ from typing import Any
 
 from ichnos.sanitize import clean_text, normalize_image
 from ichnos.schema.event import Event
+from ichnos.windows import system_tool_path
 
 
 @dataclass(frozen=True)
@@ -138,7 +139,7 @@ def _extract_task_event(
     identity = hashlib.sha256(identity_input.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
     raw_xml = ET.tostring(task, encoding="unicode")
     return Event(
-        event_id=f"schtask:{host}:{identity}",
+        event_id=f"schtask:{host}:{identity}:{_iso_utc(observed_at)}",
         timestamp=observed_at,
         host=host,
         source="scheduled_tasks",
@@ -227,7 +228,7 @@ def read_scheduled_task_events(
 
     try:
         proc = run_cmd(
-            ["schtasks", "/Query", "/XML", "ONE"],
+            [system_tool_path("schtasks"), "/Query", "/XML", "ONE"],
             capture_output=True,
             timeout=30,
             shell=False,

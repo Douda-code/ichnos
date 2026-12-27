@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import pytest
@@ -202,3 +205,64 @@ def test_store_summary_and_latest_detail_timestamp() -> None:
         assert store.latest_detail_timestamp("sysmon", "observed_at_utc") is None
         with pytest.raises(ValueError, match="detail_key"):
             store.latest_detail_timestamp("zone_identifier", "bad.key")
+
+
+def test_integrity_verification_cache_tracks_local_and_external_writes(tmp_path, monkeypatch) -> None:
+    db_path = tmp_path / "integrity-cache.db"
+    store = SQLiteStore(str(db_path))
+    calls = 0
+    verify_event_chain = store.verify_event_chain
+
+    def counted_verify():
+        nonlocal calls
+        calls += 1
+        return verify_event_chain()
+
+    monkeypatch.setattr(store, "verify_event_chain", counted_verify)
+    store.verify_integrity()
+    store.verify_integrity()
+    assert calls == 1
+
+    store.add(_minimal("cache-event", _ts(2026, 8, 1)))
+    store.verify_integrity()
+    assert calls == 2
+
+    with sqlite3.connect(db_path) as external:
+        external.execute("UPDATE events SET category = 'tampered' WHERE event_id = 'cache-event'")
+    report = store.verify_integrity()
+    assert calls == 3
+    assert not report.ok
+    store.close()
+
+
+def test_collection_lock_serializes_runs_for_the_same_database(tmp_path) -> None:
+    db_path = tmp_path / "run-lock.db"
+    first = SQLiteStore(str(db_path))
+    second = SQLiteStore(str(db_path))
+    assert first._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+    start = threading.Barrier(2)
+    guard = threading.Lock()
+    active = 0
+    maximum_active = 0
+
+    def run(store: SQLiteStore) -> None:
+        nonlocal active, maximum_active
+        start.wait(timeout=5)
+        with store.collection_lock():
+            with guard:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            time.sleep(0.02)
+            with guard:
+                active -= 1
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(run, store) for store in (first, second)]
+            for future in futures:
+                future.result(timeout=5)
+    finally:
+        first.close()
+        second.close()
+
+    assert maximum_active == 1

@@ -200,7 +200,12 @@ def _prepare_database(settings: Settings) -> Path:
 def _run_collect(settings: Settings) -> int:
     db_path = _prepare_database(settings)
     with SQLiteStore(str(db_path)) as store:
+        preflight = store.verify_integrity()
+        if not preflight.ok:
+            print(f"error: evidence integrity failure: {preflight.summary}", file=sys.stderr)
+            return 1
         results = ingest_all(store, settings)
+        integrity = store.verify_integrity()
     for source, result in results.items():
         if isinstance(result, str):
             print(f"{_clean(source)}: error: {_clean(result)}")
@@ -219,7 +224,11 @@ def _run_collect(settings: Settings) -> int:
         if result.errors:
             line += f" errors={_clean('; '.join(result.errors))}"
         print(line)
-    return 0
+    if not integrity.ok:
+        print(f"error: evidence integrity failure: {integrity.summary}", file=sys.stderr)
+        return 1
+    succeeded = any(isinstance(result, IngestReport) and not result.errors for result in results.values())
+    return 1 if (results or settings.enabled_sources) and not succeeded else 0
 
 
 def _run_report(settings: Settings, days: int) -> int:
@@ -507,18 +516,23 @@ def _render_protocol_summary(result: ProtocolResult) -> str:
 def _run_protocol(settings: Settings, hours: int, json_output: bool = False) -> int:
     db_path = _prepare_database(settings)
     with SQLiteStore(str(db_path)) as store:
-        result = run_regular_protocol(
-            store,
-            settings,
-            hours=hours,
-            state_path=settings.data_dir / "protocol-state.json",
-            database_identity=db_path.resolve(),
-        )
+        with store.collection_lock():
+            result = run_regular_protocol(
+                store,
+                settings,
+                hours=hours,
+                state_path=settings.data_dir / "protocol-state.json",
+                database_identity=db_path.resolve(),
+            )
     if json_output:
         print(json.dumps(result.to_dict(), ensure_ascii=True, indent=2))
     else:
         print(_render_protocol_summary(result))
-    return 0 if result.integrity_ok else 1
+    collect_stage = next(
+        (stage for stage in result.stages if stage.name == "collect"),
+        None,
+    )
+    return 0 if result.integrity_ok and collect_stage is not None and collect_stage.status != "failed" else 1
 
 
 def _run_ask(settings: Settings, question: str, days: int, allow_ai: bool) -> int:

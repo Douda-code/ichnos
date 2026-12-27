@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 import re
 import sys
@@ -8,10 +9,12 @@ import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from ichnos.sanitize import bound_raw_evidence, clean_text, normalize_image, parse_zone_fields
 from ichnos.schema.event import Event
+from ichnos.windows import system_tool_path
 
 _NS = "http://schemas.microsoft.com/win/2004/08/events/event"
 _T = f"{{{_NS}}}"
@@ -339,16 +342,20 @@ def parse_sysmon_xml(xml: str) -> Event | None:
 def read_sysmon_events(
     max_events: int = 1000,
     encoding: str = "utf-8",
+    after_record_id: int = 0,
 ) -> ReadResult:
+    from ichnos.collectors.eventlog import _event_record_id, _record_id_filter
+
     try:
         proc = subprocess.run(
             [
-                "wevtutil",
+                system_tool_path("wevtutil"),
                 "qe",
                 "Microsoft-Windows-Sysmon/Operational",
+                f"/q:{_record_id_filter(None, after_record_id)}",
                 "/f:xml",
                 f"/c:{max_events}",
-                "/rd:true",
+                "/rd:false",
             ],
             capture_output=True,
             text=True,
@@ -366,12 +373,16 @@ def read_sysmon_events(
     unsupported = 0
     malformed: list[str] = []
     chunks = _split_event_xml(proc.stdout)
+    bookmark = after_record_id
     for chunk in chunks:
+        record_id = _event_record_id(chunk)
         try:
             parsed = parse_sysmon_xml(chunk)
         except ValueError as exc:
             malformed.append(clean_text(str(exc), 200))
-            continue
+            break
+        if record_id is not None:
+            bookmark = record_id
         if parsed is None:
             unsupported += 1
             continue
@@ -384,6 +395,11 @@ def read_sysmon_events(
             "queried_record_count": len(chunks),
             "event_limit": max_events,
             "limit_reached": len(chunks) >= max_events,
+            "bookmarks": (
+                {"Microsoft-Windows-Sysmon/Operational": bookmark}
+                if bookmark > after_record_id
+                else {}
+            ),
         },
     )
 
@@ -536,7 +552,25 @@ def read_sysmon_config_summary(
     if runner is None and sys.platform != "win32":
         return None
     run_cmd = runner or subprocess.run
-    for exe in ("sysmon64", "sysmon"):
+    if runner is None:
+        system_root = os.environ.get("SystemRoot")
+        executables = (
+            tuple(
+                str(candidate.resolve())
+                for candidate in (
+                    Path(system_root) / "Sysmon64.exe",
+                    Path(system_root) / "Sysmon.exe",
+                    Path(system_root) / "System32" / "Sysmon64.exe",
+                    Path(system_root) / "System32" / "Sysmon.exe",
+                )
+                if candidate.is_file()
+            )
+            if system_root
+            else ()
+        )
+    else:
+        executables = ("sysmon64", "sysmon")
+    for exe in executables:
         try:
             proc = run_cmd(
                 [exe, "-c"],

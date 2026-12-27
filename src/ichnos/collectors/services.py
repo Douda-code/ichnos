@@ -97,7 +97,7 @@ def _extract_service_event(
     identity = hashlib.sha256(identity_input.encode("utf-8", errors="surrogatepass")).hexdigest()[:16]
     return (
         Event(
-            event_id=f"service:{host}:{identity}",
+            event_id=f"service:{host}:{identity}:{_iso_utc(observed_at)}",
             timestamp=observed_at,
             host=host,
             source="windows_services",

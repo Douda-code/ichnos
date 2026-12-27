@@ -14,6 +14,7 @@ from typing import Any
 
 from ichnos.sanitize import clean_text
 from ichnos.schema.event import Event
+from ichnos.windows import system_tool_path
 
 TOOL_VERSION = "1"
 DEFAULT_MAX_FILE_BYTES = 200_000_000
@@ -130,7 +131,7 @@ def signature_check(
     env = dict(os.environ, ICHNOS_SIG_TARGET=abs_path)
     try:
         proc = run_cmd(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            [system_tool_path("powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", script],
             env=env,
             capture_output=True,
             text=True,

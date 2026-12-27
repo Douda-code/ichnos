@@ -18,6 +18,7 @@ from ichnos.targeted import (
     yara_scan,
 )
 from ichnos.tools.runner import call_tool
+from ichnos.windows import system_tool_path
 
 NOW = datetime(2026, 12, 17, 0, 30, 0, tzinfo=timezone.utc)
 
@@ -55,7 +56,7 @@ def test_signature_check_hashes_first_and_handles_valid_and_unavailable(tmp_path
 
     def fake_ps(cmd, *, env, **_kw):
         seen_env.update(env)
-        assert cmd[:3] == ["powershell", "-NoProfile", "-NonInteractive"]
+        assert cmd[:3] == [system_tool_path("powershell.exe"), "-NoProfile", "-NonInteractive"]
         return SimpleNamespace(
             returncode=0,
             stdout=json.dumps(

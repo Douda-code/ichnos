@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import shutil
 import struct
 import zipfile
 from datetime import datetime, timezone
@@ -106,6 +107,42 @@ def test_offline_bundle_round_trip_and_chromium_privacy(tmp_path: Path) -> None:
     assert "Private title" not in rendered
     assert "visited.example.test" not in rendered
     assert event.raw == ""
+
+
+@pytest.mark.parametrize("include_shm", [False, True])
+def test_offline_import_uses_temporary_copies_of_wal_sidecars(
+    tmp_path: Path,
+    include_shm: bool,
+) -> None:
+    original = tmp_path / "History"
+    _create_history(original)
+    writer = sqlite3.connect(original)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("PRAGMA wal_autocheckpoint=0")
+    writer.execute("UPDATE downloads SET state=1 WHERE id=1")
+    writer.commit()
+    wal = Path(str(original) + "-wal")
+    shm = Path(str(original) + "-shm")
+    assert wal.is_file()
+
+    source = tmp_path / "copied"
+    target = source / "artifacts" / "browser" / "chromium" / "Default" / "History"
+    target.parent.mkdir(parents=True)
+    shutil.copyfile(original, target)
+    shutil.copyfile(wal, Path(str(target) + "-wal"))
+    if include_shm and shm.is_file():
+        shutil.copyfile(shm, Path(str(target) + "-shm"))
+    bundle = tmp_path / "bundle"
+    create_bundle(source, bundle, source_host="LAB-HOST", collected_at=BASE)
+    source_hash = hashlib.sha256(target.read_bytes()).hexdigest()
+
+    imported = parse_offline_bundle(bundle)
+    writer.close()
+
+    assert len(imported.events) == 1
+    assert imported.events[0].details["state"] == 1
+    assert hashlib.sha256(target.read_bytes()).hexdigest() == source_hash
+    assert verify_bundle(bundle).ok
 
 
 def test_offline_bundle_detects_missing_corrupt_and_unlisted_files(tmp_path: Path) -> None:

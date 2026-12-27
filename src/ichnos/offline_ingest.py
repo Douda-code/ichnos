@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+import shutil
+import tempfile
 
 from ichnos.chromium_history import PARSER_VERSION as CHROMIUM_PARSER_VERSION
 from ichnos.chromium_history import parse_chromium_history
@@ -34,6 +37,7 @@ def parse_offline_bundle(bundle_dir: str | Path) -> OfflineImportResult:
     artifacts_parsed = 0
     skipped_rows = 0
     truncated = False
+    source_artifacts: list[tuple[Path, str]] = []
     for entry in entries:
         if not isinstance(entry, dict):
             raise ValueError("offline bundle file inventory contains a malformed entry")
@@ -48,17 +52,36 @@ def parse_offline_bundle(bundle_dir: str | Path) -> OfflineImportResult:
             continue
         if filename not in {"history", "history.sqlite", "history.db"}:
             continue
-        result = parse_chromium_history(
-            verified.root.joinpath(*relative.parts),
-            artifact_path=relative_name,
-            artifact_sha256=digest,
-            source_host=source_host,
-            bundle_id=bundle_id,
-        )
+        source_path = verified.root.joinpath(*relative.parts)
+        source_artifacts.append((source_path, digest))
+        with tempfile.TemporaryDirectory(prefix="ichnos-chromium-") as temporary:
+            copied_path = Path(temporary) / source_path.name
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                source_component = Path(str(source_path) + suffix)
+                if source_component.exists():
+                    shutil.copyfile(source_component, Path(str(copied_path) + suffix))
+            result = parse_chromium_history(
+                copied_path,
+                artifact_path=relative_name,
+                artifact_sha256=digest,
+                source_host=source_host,
+                bundle_id=bundle_id,
+            )
         events.extend(result.events)
         skipped_rows += result.skipped_rows
         truncated |= result.truncated
         artifacts_parsed += 1
+    reverified = require_verified_bundle(bundle_dir)
+    if reverified.manifest != manifest:
+        raise ValueError("offline bundle changed while Chromium history was being imported")
+    for artifact, expected_digest in source_artifacts:
+        digest_state = hashlib.sha256()
+        with artifact.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest_state.update(chunk)
+        digest = digest_state.hexdigest()
+        if digest != expected_digest:
+            raise ValueError(f"offline artifact changed while importing: {artifact.name}")
     return OfflineImportResult(
         bundle_id=bundle_id,
         source_host=source_host,

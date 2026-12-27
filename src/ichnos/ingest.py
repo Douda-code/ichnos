@@ -50,6 +50,97 @@ def _observed_ids(events: list[Event]) -> dict[str, int]:
     return counts
 
 
+def _saved_bookmarks(store: SQLiteStore, source: str) -> dict[str, int]:
+    bookmarks: dict[str, int] = {}
+    for run in store.collection_runs(source, limit=500):
+        metadata = run.get("source_metadata")
+        values = metadata.get("bookmarks") if isinstance(metadata, dict) else None
+        if not isinstance(values, dict):
+            continue
+        for channel, record_id in values.items():
+            if (
+                isinstance(channel, str)
+                and isinstance(record_id, int)
+                and not isinstance(record_id, bool)
+                and record_id >= 0
+            ):
+                bookmarks.setdefault(channel, record_id)
+    return bookmarks
+
+
+def _resume_bookmark(
+    store: SQLiteStore,
+    source: str,
+    channel: str,
+    current_retention: object,
+) -> int:
+    current_oldest = _retained_record_ids(current_retention).get(channel)
+    saved_bookmark = _saved_bookmarks(store, source).get(channel, 0)
+    previous_oldest = _saved_retained_ids(store, source).get(channel)
+    if (
+        current_oldest is not None
+        and previous_oldest is not None
+        and current_oldest < previous_oldest
+    ):
+        return max(0, current_oldest - 1)
+    return saved_bookmark
+
+
+def _retained_record_ids(retention: object) -> dict[str, int]:
+    records = retention if isinstance(retention, list) else [retention]
+    retained: dict[str, int] = {}
+    for item in records:
+        if not isinstance(item, dict):
+            continue
+        record_id = item.get("oldest_record_id")
+        item_channel = item.get("channel")
+        if (
+            isinstance(item_channel, str)
+            and item.get("status") == "known"
+            and isinstance(record_id, int)
+            and not isinstance(record_id, bool)
+            and record_id >= 0
+        ):
+            retained[item_channel] = record_id
+    return retained
+
+
+def _saved_retained_ids(store: SQLiteStore, source: str) -> dict[str, int]:
+    retained: dict[str, int] = {}
+    for run in store.collection_runs(source, limit=500):
+        metadata = run.get("source_metadata")
+        values = _retained_record_ids(
+            metadata.get("retention") if isinstance(metadata, dict) else None
+        )
+        for channel, record_id in values.items():
+            retained.setdefault(channel, record_id)
+    return retained
+
+
+def _merge_bookmarks(
+    store: SQLiteStore,
+    source: str,
+    metadata: dict[str, object],
+) -> dict[str, object]:
+    bookmarks = _saved_bookmarks(store, source)
+    previous_retention = _saved_retained_ids(store, source)
+    for channel, current_oldest in _retained_record_ids(metadata.get("retention")).items():
+        previous_oldest = previous_retention.get(channel)
+        if previous_oldest is not None and current_oldest < previous_oldest:
+            bookmarks[channel] = max(0, current_oldest - 1)
+    observed = metadata.get("bookmarks")
+    if isinstance(observed, dict):
+        for channel, record_id in observed.items():
+            if (
+                isinstance(channel, str)
+                and isinstance(record_id, int)
+                and not isinstance(record_id, bool)
+                and record_id >= 0
+            ):
+                bookmarks[channel] = max(bookmarks.get(channel, 0), record_id)
+    return {**metadata, "bookmarks": bookmarks}
+
+
 @dataclass(frozen=True)
 class IngestReport:
     inserted: int
@@ -65,6 +156,8 @@ class IngestReport:
     oldest_available: datetime | None = None
     newest_available: datetime | None = None
     source_metadata: dict[str, object] = field(default_factory=dict)
+    recording_start: datetime | None = None
+    recording_end: datetime | None = None
 
 
 def ingest_sysmon(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
@@ -74,7 +167,13 @@ def ingest_sysmon(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
     intentionally thin so callers can treat the reader and the database as the only
     moving parts.
     """
-    result: ReadResult = read_sysmon_events(max_events=max_events)
+    channel = "Microsoft-Windows-Sysmon/Operational"
+    retention = read_oldest_channel_record(channel)
+    bookmark = _resume_bookmark(store, "sysmon", channel, retention)
+    result: ReadResult = read_sysmon_events(
+        max_events=max_events,
+        after_record_id=bookmark,
+    )
     inserted, duplicates = store.add_new(result.events)
     oldest, newest = _event_bounds(result.events)
     config_summary = read_sysmon_config_summary()
@@ -88,18 +187,24 @@ def ingest_sysmon(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
         oldest_available=oldest,
         newest_available=newest,
         source_metadata={
-            "retention": read_oldest_channel_record("Microsoft-Windows-Sysmon/Operational"),
+            "retention": retention,
             "sysmon_config": config_summary or {"status": "unknown", "reason": "active config summary unavailable"},
             "observed_event_ids": _observed_ids(result.events),
             "event_count": len(result.events),
-            **result.metadata,
+            **_merge_bookmarks(store, "sysmon", {"retention": retention, **result.metadata}),
         },
     )
 
 
 def ingest_defender(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
     """Ingest Defender output into the store, reporting what was accepted or skipped."""
-    result: ReadResult = read_defender_events(max_events=max_events)
+    channel = "Microsoft-Windows-Windows Defender/Operational"
+    retention = read_oldest_channel_record(channel)
+    bookmark = _resume_bookmark(store, "defender", channel, retention)
+    result: ReadResult = read_defender_events(
+        max_events=max_events,
+        after_record_id=bookmark,
+    )
     inserted, duplicates = store.add_new(result.events)
     oldest, newest = _event_bounds(result.events)
     return IngestReport(
@@ -111,10 +216,10 @@ def ingest_defender(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
         oldest_available=oldest,
         newest_available=newest,
         source_metadata={
-            "retention": read_oldest_channel_record("Microsoft-Windows-Windows Defender/Operational"),
+            "retention": retention,
             "observed_event_ids": _observed_ids(result.events),
             "event_count": len(result.events),
-            **result.metadata,
+            **_merge_bookmarks(store, "defender", {"retention": retention, **result.metadata}),
         },
     )
 
@@ -141,7 +246,15 @@ def ingest_download_tags(store: SQLiteStore, root: str, **kwargs: Any) -> Ingest
 
 def ingest_winlog(store: SQLiteStore, max_events: int = 500) -> IngestReport:
     """Ingest narrowly queried Windows log-clear records."""
-    result: ReadResult = read_winlog_events(max_events=max_events)
+    retention = [read_oldest_channel_record(channel) for channel in ("Security", "System")]
+    bookmarks = {
+        channel: _resume_bookmark(store, "windows_eventlog", channel, retention)
+        for channel in ("Security", "System")
+    }
+    result: ReadResult = read_winlog_events(
+        max_events=max_events,
+        bookmarks=bookmarks,
+    )
     inserted, duplicates = store.add_new(result.events)
     oldest, newest = _event_bounds(result.events)
     return IngestReport(
@@ -153,13 +266,10 @@ def ingest_winlog(store: SQLiteStore, max_events: int = 500) -> IngestReport:
         oldest_available=oldest,
         newest_available=newest,
         source_metadata={
-            "retention": [
-                read_oldest_channel_record("Security"),
-                read_oldest_channel_record("System"),
-            ],
+            "retention": retention,
             "observed_event_ids": _observed_ids(result.events),
             "event_count": len(result.events),
-            **result.metadata,
+            **_merge_bookmarks(store, "windows_eventlog", {"retention": retention, **result.metadata}),
         },
         errors=list(result.metadata.get("channel_errors", [])),
     )
@@ -171,7 +281,22 @@ def _ingest_event_source(
     source: str,
     max_events: int,
 ) -> IngestReport:
-    result: ReadResult = reader(max_events=max_events)
+    channel = {
+        "powershell_operational": "Microsoft-Windows-PowerShell/Operational",
+        "windows_security": "Security",
+        "windows_system": "System",
+    }[source]
+    source_metadata = windows_source_metadata(source)
+    bookmark = _resume_bookmark(
+        store,
+        source,
+        channel,
+        source_metadata.get("retention"),
+    )
+    result: ReadResult = reader(
+        max_events=max_events,
+        after_record_id=bookmark,
+    )
     inserted, duplicates = store.add_new(result.events)
     oldest, newest = _event_bounds(result.events)
     return IngestReport(
@@ -183,9 +308,9 @@ def _ingest_event_source(
         oldest_available=oldest,
         newest_available=newest,
         source_metadata={
-            **windows_source_metadata(source),
+            **source_metadata,
             "observed_event_ids": _observed_ids(result.events),
-            **result.metadata,
+            **_merge_bookmarks(store, source, {**source_metadata, **result.metadata}),
         },
     )
 
@@ -240,7 +365,13 @@ def ingest_scheduled_tasks(store: SQLiteStore, max_events: int = 1000) -> Ingest
 
 def ingest_wfp(store: SQLiteStore, max_events: int = 500, *, opt_in: bool = False) -> IngestReport:
     """Ingest Security 5156/5154 Filtering Platform records when explicitly opted in."""
-    result = read_wfp_events(max_events=max_events, opt_in=opt_in)
+    retention = read_oldest_channel_record("Security")
+    bookmark = _resume_bookmark(store, "windows_wfp", "Security", retention)
+    result = read_wfp_events(
+        max_events=max_events,
+        opt_in=opt_in,
+        after_record_id=bookmark,
+    )
     inserted, duplicates = store.add_new(result.events)
     oldest, newest = _event_bounds(result.events)
     return IngestReport(
@@ -252,10 +383,24 @@ def ingest_wfp(store: SQLiteStore, max_events: int = 500, *, opt_in: bool = Fals
         errors=result.errors,
         oldest_available=oldest,
         newest_available=newest,
+        source_metadata=_merge_bookmarks(
+            store,
+            "windows_wfp",
+            {
+                "retention": retention,
+                "bookmarks": result.bookmarks,
+                "limit_reached": len(result.events) >= max_events,
+            },
+        ),
     )
 
 
 def ingest_all(store: SQLiteStore, settings: Settings) -> dict[str, IngestReport | str]:
+    with store.collection_lock():
+        return _ingest_all_locked(store, settings)
+
+
+def _ingest_all_locked(store: SQLiteStore, settings: Settings) -> dict[str, IngestReport | str]:
     """Run each enabled collector independently and record collection-run metadata."""
     from ichnos.collectors.registry import COLLECTORS
 
@@ -297,8 +442,17 @@ def ingest_all(store: SQLiteStore, settings: Settings) -> dict[str, IngestReport
                 errors=report.errors,
                 started_at=started_at,
                 completed_at=completed_at,
-                recording_start=report.oldest_available,
-                recording_end=report.newest_available,
+                recording_start=(
+                    report.recording_start
+                    or report.oldest_available
+                    or started_at
+                ),
+                recording_end=(
+                    report.recording_end
+                    or report.newest_available
+                    or completed_at
+                ),
+                status="failed" if report.errors else "success",
                 source_metadata=report.source_metadata,
             )
         except Exception as exc:

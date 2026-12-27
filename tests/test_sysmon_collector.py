@@ -705,6 +705,23 @@ def test_read_sysmon_events_read_result_and_subprocess_encoding() -> None:
     assert run.call_args.kwargs["timeout"] == 30
 
 
+def test_sysmon_reader_uses_forward_record_bookmark_and_reports_truncation() -> None:
+    xml = _wrap(1, 42, _data("UtcTime", "2026-10-22 20:42:04.921"))
+    with patch(
+        "ichnos.collectors.sysmon.subprocess.run",
+        return_value=MagicMock(returncode=0, stdout=xml, stderr=""),
+    ) as run:
+        result = read_sysmon_events(1, after_record_id=41)
+
+    args = run.call_args.args[0]
+    assert "/q:*[System[EventRecordID > 41]]" in args
+    assert "/rd:false" in args
+    assert result.metadata["bookmarks"] == {
+        "Microsoft-Windows-Sysmon/Operational": 42,
+    }
+    assert result.metadata["limit_reached"] is True
+
+
 def test_unknown_process_image_normalized_to_none() -> None:
     net_body = "\n".join(
         [

@@ -8,6 +8,32 @@ from typing import Any
 from ichnos.collectors.defender import _parse_defender_system_time
 from ichnos.collectors.sysmon import _T, _split_event_xml
 from ichnos.sanitize import clean_text
+from ichnos.windows import system_tool_path
+
+
+def _event_record_id(xml: str) -> int | None:
+    try:
+        root = ET.fromstring(xml)
+        system = root.find(f"{_T}System")
+        value = system.findtext(f"{_T}EventRecordID") if system is not None else None
+        return int(value) if value else None
+    except (ET.ParseError, TypeError, ValueError):
+        return None
+
+
+def _event_record_bookmark(chunks: list[str]) -> int | None:
+    record_ids = [value for chunk in chunks if (value := _event_record_id(chunk)) is not None]
+    return max(record_ids, default=None)
+
+
+def _record_id_filter(event_filter: str | None, after_record_id: int) -> str:
+    if isinstance(after_record_id, bool) or after_record_id < 0:
+        raise ValueError("after_record_id must be a non-negative integer")
+    predicates = []
+    if event_filter:
+        predicates.append(f"({event_filter})")
+    predicates.append(f"EventRecordID > {after_record_id}")
+    return "*[System[" + " and ".join(predicates) + "]]"
 
 
 def read_oldest_channel_record(
@@ -26,7 +52,7 @@ def read_oldest_channel_record(
     }
     try:
         proc = (runner or subprocess.run)(
-            ["wevtutil", "qe", channel, "/f:xml", "/c:1", "/rd:false"],
+            [system_tool_path("wevtutil"), "qe", channel, "/f:xml", "/c:1", "/rd:false"],
             capture_output=True,
             text=True,
             encoding=encoding,

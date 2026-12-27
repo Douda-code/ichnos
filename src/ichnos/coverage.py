@@ -212,11 +212,16 @@ def coverage_for_window(
             retention = latest_metadata.get("retention") if isinstance(latest_metadata, dict) else None
             retention_records = retention if isinstance(retention, list) else [retention]
             channel_results = [item for item in retention_records if isinstance(item, dict)]
-            if not channel_results or any(item.get("status") != "known" for item in channel_results):
+            if not channel_results or any(
+                item.get("status") not in {"known", "empty"}
+                for item in channel_results
+            ):
                 reasons.append("The actual oldest retained event-log record is unknown or unavailable.")
                 if status == "covered":
                     status = "partial"
             else:
+                if all(item.get("status") == "empty" for item in channel_results):
+                    reasons.append("The event-log retention query found no retained records.")
                 oldest_retained = min(
                     (
                         _parse_metadata_time(item.get("oldest_timestamp"))
@@ -225,11 +230,13 @@ def coverage_for_window(
                     ),
                     default=None,
                 )
-                if oldest_retained is None:
+                if oldest_retained is None and not all(
+                    item.get("status") == "empty" for item in channel_results
+                ):
                     reasons.append("The actual oldest retained event-log timestamp is unavailable.")
                     if status == "covered":
                         status = "partial"
-                elif oldest_retained > start:
+                elif oldest_retained is not None and oldest_retained > start:
                     reasons.append(
                         f"The oldest retained event-log record is {_format_time(oldest_retained)}, after the requested window began."
                     )
