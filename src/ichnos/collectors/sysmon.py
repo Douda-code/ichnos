@@ -21,12 +21,26 @@ _CATEGORY = {
     4: "sensor_state",
     5: "process_terminate",
     3: "network_connect",
+    8: "remote_thread",
+    10: "process_access",
     11: "file_create",
     12: "registry_change",
     13: "registry_set",
     15: "file_stream",
+    16: "config_change",
+    19: "wmi_event",
+    20: "wmi_event",
+    21: "wmi_event",
     22: "dns_query",
+    23: "file_delete",
+    25: "process_tampering",
+    26: "file_delete",
     255: "sensor_health",
+}
+_WMI_KINDS = {
+    19: "filter",
+    20: "consumer",
+    21: "binding",
 }
 _EVENT1_TOP = frozenset(
     {
@@ -168,6 +182,68 @@ def parse_sysmon_xml(xml: str) -> Event | None:
                 # Registry value payloads can be long/binary-like; keep evidence but enforce bounded size.
                 if len(value_data) > 1000:
                     details["value_data_truncated"] = "true"
+    elif sysmon_id == 8:
+        process_guid = fields.get("SourceProcessGuid") or None
+        pid = _optional_int(fields.get("SourceProcessId"), "SourceProcessId")
+        image = normalize_image(fields.get("SourceImage"))
+        user = fields.get("SourceUser") or None
+        details = _details_from(
+            fields,
+            {"SourceProcessGuid", "SourceProcessId", "SourceImage", "SourceUser"},
+        )
+        if details.get("TargetImage"):
+            normalized_target = normalize_image(details["TargetImage"])
+            if normalized_target:
+                details["TargetImage"] = normalized_target
+            else:
+                del details["TargetImage"]
+    elif sysmon_id == 10:
+        process_guid = fields.get("SourceProcessGUID") or fields.get("SourceProcessGuid") or None
+        pid = _optional_int(fields.get("SourceProcessId"), "SourceProcessId")
+        image = normalize_image(fields.get("SourceImage"))
+        user = fields.get("SourceUser") or None
+        details = _details_from(
+            fields,
+            {"SourceProcessGUID", "SourceProcessGuid", "SourceProcessId", "SourceImage", "SourceUser"},
+        )
+        if details.get("TargetImage"):
+            normalized_target = normalize_image(details["TargetImage"])
+            if normalized_target:
+                details["TargetImage"] = normalized_target
+            else:
+                del details["TargetImage"]
+        if "CallTrace" in details and len(details["CallTrace"]) > 500:
+            details["CallTrace"] = details["CallTrace"][:500]
+            details["call_trace_truncated"] = "true"
+    elif sysmon_id == 16:
+        process_guid = None
+        pid = None
+        image = None
+        user = None
+        details = _details_from(fields, frozenset())
+        _, sha256, _ = _split_hashes(fields.get("ConfigurationFileHash", ""))
+        if sha256:
+            details["configuration_sha256"] = sha256
+    elif sysmon_id in _WMI_KINDS:
+        process_guid = None
+        pid = None
+        image = None
+        user = fields.get("User") or None
+        details = _details_from(fields, frozenset({"User"}))
+        details["wmi_kind"] = _WMI_KINDS[sysmon_id]
+    elif sysmon_id in {23, 26}:
+        md5, sha256, imp = _split_hashes(fields.get("Hashes", ""))
+        file_hash = sha256 or None
+        details = _details_from(fields, _COMMON_TOP | {"Hashes"})
+        if md5:
+            details["MD5"] = md5
+        if imp:
+            details["IMPHASH"] = imp
+        details["archived"] = "true" if sysmon_id == 23 else "false"
+    elif sysmon_id == 25:
+        details = _details_from(fields, _COMMON_TOP | {"Type"})
+        if fields.get("Type"):
+            details["tampering_type"] = fields["Type"]
     elif sysmon_id == 255:
         process_guid = None
         pid = None
@@ -386,14 +462,15 @@ def _apply_event15_contents(details: dict[str, str], contents: str) -> None:
 
 
 _SHA256_RE = re.compile(r"\b([A-Fa-f0-9]{64})\b")
+_RULE_LINE_RE = re.compile(r"^\s*-\s*([A-Za-z0-9_]+)\s+onmatch:\s*(include|exclude)\b", re.IGNORECASE)
 
 
-def read_sysmon_config_identity(
+def read_sysmon_config_summary(
     *,
     runner: Callable[..., Any] | None = None,
     encoding: str = "mbcs",
-) -> str | None:
-    """Return SHA-256 identity of the active Sysmon config via ``sysmon -c``, or None."""
+) -> dict[str, object] | None:
+    """Read active Sysmon config SHA-256 and rule-group modes via ``sysmon -c``."""
     if runner is None and sys.platform != "win32":
         return None
     run_cmd = runner or subprocess.run
@@ -416,12 +493,38 @@ def read_sysmon_config_identity(
         output = (proc.stdout or "").strip()
         if not output:
             continue
+
+        config_hash: str | None = None
+        rules: dict[str, str] = {}
         for line in output.splitlines():
-            if "sha256" in line.casefold():
+            if config_hash is None and "sha256" in line.casefold():
                 match = _SHA256_RE.search(line)
                 if match:
-                    return match.group(1).upper()
-        normalized = "\n".join(line.strip() for line in output.splitlines() if line.strip())
-        if normalized:
-            return hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest().upper()
+                    config_hash = match.group(1).upper()
+            rule_match = _RULE_LINE_RE.match(line)
+            if rule_match:
+                rules[rule_match.group(1)] = rule_match.group(2).lower()
+
+        if config_hash is None:
+            normalized = "\n".join(line.strip() for line in output.splitlines() if line.strip())
+            if normalized:
+                config_hash = hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest().upper()
+
+        return {
+            "config_hash": config_hash,
+            "rules": rules,
+        }
     return None
+
+
+def read_sysmon_config_identity(
+    *,
+    runner: Callable[..., Any] | None = None,
+    encoding: str = "mbcs",
+) -> str | None:
+    """Return SHA-256 identity of the active Sysmon config via ``sysmon -c``, or None."""
+    summary = read_sysmon_config_summary(runner=runner, encoding=encoding)
+    if summary is None:
+        return None
+    config_hash = summary.get("config_hash")
+    return str(config_hash) if config_hash else None

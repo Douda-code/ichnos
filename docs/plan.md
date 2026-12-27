@@ -31,6 +31,16 @@ VERIFIED (code: `src/ichnos/collectors/`, `src/ichnos/playbooks/detection.py`): 
 - VERIFIED (code: `src/ichnos/ingest.py`): `ingest_sysmon` and `ingest_defender` report inserted, duplicate, unsupported, and malformed event counts.
 - VERIFIED (code: `src/ichnos/playbooks/detection.py`): the deterministic detection playbook creates a timeline, groups repeated network activity, adds caveats, and supports one report per Defender `detection_id`. `render_report` sanitizes display strings with `_clean`.
 
+### Kernel and pluggable roles
+
+DECISION: organize Ichnos as a **deterministic local investigation kernel** surrounded by replaceable, permission-gated modules rather than one monolithic script or AI agent:
+
+- **Ichnos Kernel:** `SQLiteStore` (append-only, SHA-256 hash-chained events & audit log) + `Query` + `Coverage` + `Structured Evidence Graph` + `Policy/Audit Gate` + `Command/Control Interface`.
+- **Data Fetchers:** Recorded Windows event-log collectors, retroactive disk/browser artifact parsers, offline bundle importers, and live `L1` state snapshots. All fetchers emit normalized, provenance-tagged records without interpreting them.
+- **Investigators:** Deterministic rules/playbooks (`L0`) plus optional bounded AI agents (offline/local or explicitly consented cloud models) that query the kernel's Structured Evidence Graph through `L0`–`L2` tools and have every claim checked against cited event IDs.
+- **Third-Party Tool Adapters:** Narrow, Ichnos-owned wrappers (`L1`/`L2`) for external tools (`Wireshark`/`tshark`, `Nmap`, file metadata extractors, YARA) with named-target scoping, timeouts, output caps, untrusted-text sanitization, and external-CLI isolation so third-party licenses and failures stay outside the core.
+- **Live Detector & Lockdown Responder:** An opt-in continuous watcher (`Protective Mode`) plus reversible, user-approved `L3` containment actions with rollback manifests.
+
 ### Planned layers
 
 - TODO (author): **Facts layer** — turn source records into small, typed statements with provenance, without adding interpretation.
@@ -90,16 +100,21 @@ DECISION: use browser-agnostic provenance ranking: (1) download tag on the file,
 
 VERIFIED (doc, secondary: https://en.wikipedia.org/wiki/Server_Name_Indication): TLS server name indication is unencrypted in the original design; Encrypted Client Hello hides it, and Chromium 117 enabled it by default but it needs keys in DNS. Sources disagree on real-world coverage (UNVERIFIED). DECISION: do not build on packet capture; it carries a heavy privacy burden. DECISION: rule out an Ichnos kernel driver, TLS-intercepting proxy and browser extensions because they add attack surface or break trust.
 
-### Protective mode
+### Protective mode, live detector, and lockdown
 
 DECISION: design now, build later. Distinguish investigation (on demand, anchored) from protection (continuous: the same rules evaluate new events as they arrive and show the user what changed).
 
-- DECISION: notify and explain; do not block or change anything automatically. State-changing actions stay at L3: off by default, approved per action, and reversible where possible.
+- DECISION: notify and explain by default; do not block or change anything automatically. State-changing actions stay at L3: off by default, approved per action (or explicitly armed policy), and reversible where possible.
 - DECISION: every notice names its evidence IDs, strength, benign alternatives and coverage in plain language. No verdict words; retain the forbidden-word guard test.
 - DECISION: control noise with a baseline list of routine activity that records sources, rate limits and grouping. VERIFIED (data): a burst of about 45 Defender setting-change events in one second, a browser resetting its own autostart value, and VM tools spawning a console were observed.
-- DECISION: protective mode is opt-in, has a visible on/off state and resource budget, shows what it watches, and has a stop-everything control. It needs the always-on collector, so the privileged part stays small and separate.
+- DECISION: protective mode (`ichnos watch`) is opt-in, has a visible on/off state and resource budget, shows what it watches, and has a stop-everything control. It needs the always-on collector, so the privileged part stays small and separate.
 - Candidate triggers (UNVERIFIED usefulness until lab-tested): a new executable in Downloads; a new autostart entry, service or scheduled task; a new listening port; a program from a user-writable folder connecting out; a Defender setting change for a detected threat; log clearing or Sysmon service stop; a changed Sysmon config hash.
-- DECISION: protective mode inherits the consent model, privacy rules and self-integrity checks in sections 7 to 9. If integrity checks fail, say “evidence integrity unknown” rather than reassuring the user.
+- DECISION (Lockdown mechanism — feasible natively on Windows without a kernel driver): support explicit, reversible `L3` containment primitives using built-in OS controls:
+  1. **Network lockdown:** reversible Windows Defender Firewall / WFP block rules (`New-NetFirewallRule` / `netsh advfirewall`) either per-executable or host-wide (blocking outbound/inbound traffic while preserving local console/loopback control).
+  2. **Process containment:** suspend or terminate a named PID.
+  3. **Artifact & persistence containment:** move a named binary to an access-restricted quarantine store (recording original path and SHA-256) and disable/back up a named Run key, scheduled task, or service.
+  Every lockdown action writes a **rollback manifest** first and exposes `ichnos lockdown revert` ("stop everything / restore") to undo changes cleanly.
+- DECISION: protective mode and lockdown inherit the consent model, privacy rules and self-integrity checks in sections 7 to 9. If integrity checks fail, say “evidence integrity unknown” rather than reassuring the user.
 - DECISION: protective mode is not antivirus and never claims the device is safe.
 
 ### Additional evidence sources
@@ -183,6 +198,10 @@ DECISION: put capabilities behind Ichnos-owned interfaces; do not make external 
 | Velociraptor | Reference for Windows artifacts | Reference only; not a dependency | UNVERIFIED: license from memory; verify if the decision changes. |
 | Sleuth Kit | Disk analysis | Deferred | TODO (author): evaluate scope and license before considering integration. |
 | Volatility 3 | Analyze VM memory snapshots from the host | Lab-only; do not embed in a closed product without review | VERIFIED (doc: https://volatilityfoundation.org/license/, https://github.com/volatilityfoundation/volatility3): the VSL requires source publication for covered additions made available to others and explicitly includes software designed to execute Volatility and parse its results, such as a wrapper. DECISION: keep use to offline lab analysis unless distribution terms are resolved. This is not legal advice. TODO (author): ask a lawyer if commercial distribution is considered. |
+| Wireshark / `tshark` | Read-only offline `.pcap`/`.pcapng` flow/DNS/TLS metadata extraction (L2, opt-in) | Invoke external CLI behind adapter if user-installed; no silent continuous packet capture | GPL-2.0; never link or bundle GPL libraries into core. Keep capture opt-in and bounded per privacy rule in section 4. |
+| Nmap | Opt-in local or user-named port/service verification (L1/L2) | Invoke external CLI with `-oX -` XML output only on explicit target | Nmap Public Source License (NPSL); never bundle without license review and never run unprompted network scans. |
+| File metadata extractors (PE / PDF / Office / Exif) | Inspect embedded binary/document metadata for one named file (L2) | Prefer pure-Python / permissive parsers first; optional external CLI (e.g. ExifTool) behind adapter | Check per-library/CLI license (`ExifTool` Artistic/GPL) before bundling; hash target first and sanitize all strings. |
+| Offline agent / triage bundle | Exportable read-only fetcher or `.evtx`/artifact folder import (`ichnos collect-offline`) | Built-in Ichnos workflow for air-gapped or clean-boot analysis | Runs without network access; retains source host/time provenance and verifies hash chain on import. |
 
 ## 7. Control and consent model (design now, build later)
 
@@ -200,6 +219,16 @@ DECISION: put capabilities behind Ichnos-owned interfaces; do not make external 
 - DECISION: each request for more control explains what the tool will do and why in plain language. Provide a visible “stop everything” control.
 - VERIFIED (data): reading the Sysmon log required elevation in the lab. DECISION: keep any privileged collector small and separate from unprivileged analysis.
 - TODO (author): decide how consent appears and how shared-device, multi-user, and L2 consent work.
+
+### Command and control interface
+
+DECISION: expose all kernel capabilities through a unified CLI (and optional interactive shell or loopback-only local UI later) so users can ask questions, activate watchers/tools, and inspect results consistently:
+
+- **Fetch & Offline Ingest:** `ichnos collect` (live host) and `ichnos collect-offline <bundle_dir>` (air-gapped/exported artifacts).
+- **Investigate & Ask:** `ichnos investigate [--days N] [--timeline]`, `ichnos ask "<question>"`, and `ichnos shell` (interactive prompt over `Query`, Evidence Graph, and optional AI).
+- **Live Snapshots & Tools:** `ichnos snapshot --allow-live`, `ichnos tool <name> ...`, `ichnos tools`, and `ichnos audit`.
+- **Live Detector & Lockdown:** `ichnos watch start|stop|status` (notify-only Protective Mode) and `ichnos lockdown enable|status|revert` (explicitly confirmed, reversible `L3` containment).
+- **Optional Local UI (later):** Loopback-only (`127.0.0.1`, zero external listening ports) web/desktop frontend calling the same kernel API.
 
 ## 8. Privacy
 
@@ -254,17 +283,42 @@ Done when: each initial rule passes tests against scenario answer keys, coverage
 
 Browser history parsers: moved to Phase 2, as optional plugins, Chromium family first (family-wide format remains UNVERIFIED).
 
-### Phase 2 — Tool registry and targeted analysis
+### Phase 2 — Forensic depth, evidence graph & enrichment (next, before AI)
 
-Build tool registry and permission levels; add named-target hash/signature checks, YARA, optional hash lookup, and offline Volatility lab use after license review.
+Strengthen deterministic telemetry, retroactive artifacts, entity resolution, and behavioral rules so Ichnos answers investigations completely *without* AI—and gives optional Phase 3 AI a verified Structured Evidence Graph instead of raw, sparse logs. See [forensic-gap-analysis.md](forensic-gap-analysis.md).
 
-Done when: every tool has metadata, scope and permission checks, a user-visible audit record, and tests for its allowed and denied calls.
+#### Phase 2A — Deeper native telemetry & coverage truth
 
-### Phase 3 — Actions, optional AI, installer, and shipping
+1. Expand `src/ichnos/collectors/sysmon.py` to parse IDs `8` (`CreateRemoteThread`), `10` (`ProcessAccess`), `16` (`ConfigStateChanged`), `19–21` (`WmiEvent`), `23`/`26` (`FileDelete`), and `25` (`ProcessTampering`).
+2. Add PowerShell Operational ID `4104` (Script Block Logging) and opt-in/audit-aware Security & System collectors (`4624`/`4625` logons, `4688` process creation fallback, `4697`/`7045` service install, `4698` scheduled task creation, `4720`/`4732` account/admin-group changes).
+3. Record true oldest available `.evtx` record (`/rd:false /c:1`) and active Sysmon rule-coverage summary (not just config hash) per collection run; extend `coverage.py` to report `windows_wfp`, `windows_services`, `scheduled_tasks`, `powershell`, and `targeted_analysis` explicitly.
 
-Consider state-changing actions, optional AI, installer, signed distribution, and release process.
+#### Phase 2B — Retroactive execution, browser artifacts & external tool adapters
 
-Done when: action approval/reversal, local privacy defaults, integrity checks, installer behavior, and release checks pass documented end-to-end scenarios.
+1. Add optional Chromium-family browser-history plugin (locked-file-safe read-only copy of `History` + `-wal`/`-shm`, joining `downloads`, `downloads_url_chains`, and `visits`/`urls`).
+2. Add read-only retroactive artifacts that survive log wrap or missing Sysmon: Prefetch (`*.pf`), LNK/JumpLists, WMI `root\subscription`, BITS jobs, and Shimcache/Amcache triage.
+3. Add **offline triage bundle import** (`ichnos collect-offline`) to ingest exported `.evtx`, `.pcap`, browser, and artifact folders from air-gapped or clean-boot systems with source provenance intact.
+4. Extend `src/ichnos/targeted.py` and external tool adapters (`L1`/`L2`): lightweight pure-Python PE & document/file metadata inspection, optional L2 hash lookup (explicit per-send consent + audit log), opt-in offline Wireshark/`tshark` `.pcap` metadata reader, and opt-in scoped `Nmap` port/service verification.
+
+#### Phase 2C — Structured evidence graph, deduplication & behavioral rules
+
+1. Add SQLite indexes (`source`, `image`, `file_hash`, `pid`, `user`) and `events_for_user` / `events_for_pid_near` pivots.
+2. Deduplicate repeated telemetry (e.g., 32/64-bit duplicate registry events, Defender 5007 bursts) before counting while retaining all provenance IDs.
+3. Upgrade `src/ichnos/findings/facts.py` into a typed Structured Evidence Graph (`FileEntity`, `ProcessEntity`, `NetworkEndpointEntity`, `AccountEntity`, `PersistenceEntity`) resolving entities across Sysmon, Defender, Zone.Identifier, browser history, Prefetch/Amcache, and `tool_analysis`.
+4. Expand `src/ichnos/findings/baseline.py` with a data-driven signed-OS/publisher noise baseline, and add deterministic behavioral rules for LOLBins/encoded scripts, unsigned/downloaded executables in user-writable folders, injection/tampering/LSASS access, new service/task/WMI persistence, and account/logon anomalies, validated against new scenario answer keys.
+
+Done when: every Phase 2A–2C capability is tested against scripted scenarios (with and without Sysmon), `L0`–`L2` tools enforce scope/permission/audit checks, and the deterministic engine answers A–E steps over the Structured Evidence Graph without AI.
+
+### Phase 3 — Optional AI, live detector, lockdown, interface, and shipping
+
+Run optional model-agnostic AI summarization and bounded investigator agents strictly over Phase 2C's Structured Evidence Graph and findings (never raw XML), verified deterministically by cited event IDs and benchmarked against Phase 2 scenario answer keys. Build:
+
+1. **Command & Control Interface:** Unified `ichnos ask`, interactive `ichnos shell`, `ichnos tool` runner, and optional `127.0.0.1`-only local UI over the kernel API.
+2. **Live Detector (`ichnos watch`):** Always-on, low-privilege Protective Mode watcher running deterministic baseline + behavioral rules incrementally in notify-only mode with rate limits and burst grouping.
+3. **Reversible Lockdown (`ichnos lockdown` / `L3`):** Opt-in, explicitly confirmed containment primitives (Windows Firewall/WFP isolation rules, process suspend/terminate, file quarantine, service/task/Run-key disable) backed by pre-action rollback manifests and `ichnos lockdown revert`.
+4. **Hardening & Shipping:** Database encryption at rest, native `EvtQuery` API log reading (eliminating `wevtutil` codepage loss), signed releases, and installer/uninstaller checks.
+
+Done when: AI-assisted vs. deterministic baseline scores are measured on scenario answer keys, watch/lockdown activation and rollback pass end-to-end tests, and local privacy/integrity/installer checks pass.
 
 ## 11. Risks and open questions
 
@@ -287,6 +341,6 @@ Files changed: `docs/plan.md`, `docs/references.md`, `docs/status.md`.
 ### Built vs. remaining gaps (synced with code)
 
 - IMPLEMENTED: Zone.Identifier download-tag scan (`src/ichnos/collectors/download_tags.py`, `scan_download_tags`), Sysmon IDs 4 & 5 (`src/ichnos/collectors/sysmon.py`), Security/System log-clear collectors 1102 & 104 (`src/ichnos/collectors/winlog.py`), services & scheduled tasks collectors (`src/ichnos/collectors/services.py`, `src/ichnos/collectors/scheduled_tasks.py`), opt-in Security 5156/5154 Filtering Platform collector (`src/ichnos/collectors/wfp.py`), extended query/tool pivots (`events_for_file`, `events_for_program`, `events_for_destination`), coverage service with config-hash drift & collection-run tracking (`src/ichnos/coverage.py`, `src/ichnos/ingest.py`), deterministic findings engine (A–D rules + Step E disclosure + integrity check), baseline, scenario answer-key evaluation (`src/ichnos/findings/scenarios.py`, `docs/scenarios/`), SHA-256 event & audit hash chains + tamper scenario (`src/ichnos/integrity.py`, `tests/test_integrity_tamper.py`), L0/L1/L2 tool registry + audit log (`src/ichnos/tools/`, `src/ichnos/targeted.py`), and opt-in `psutil` + startup live snapshot (`src/ichnos/live.py`, `ichnos snapshot`).
-- REMAINING (Phase 2+): optional hash lookup, optional browser-history plugins, L3 state-changing tools (`quarantine_file`, `end_process`), database encryption at rest, Protective Mode, and optional AI investigator benchmarked against the deterministic baseline.
+- REMAINING (Phase 2A–2C + Phase 3): Phase 2A (Sysmon IDs 8/10/16/19–21/23/25/26, PowerShell 4104, Security/System 4624/4625/4688/4697/7045/4698/4720/4732, true oldest `.evtx` log tracking), Phase 2B (Chromium history plugin, Prefetch/LNK/WMI/BITS/Shimcache/Amcache, `collect-offline`, PE/metadata extraction, optional hash lookup, opt-in `tshark`/`nmap` adapters), Phase 2C (SQLite indexes, deduplication/burst collapsing, Structured Evidence Graph in `facts.py`, expanded baseline, behavioral LOLBin/injection/persistence/auth rules), and Phase 3 (interactive `ask`/`shell` + optional local UI, optional AI investigators over Evidence Graph, `watch` live detector, reversible `L3` `lockdown`, DB encryption, native `EvtQuery`, installer). See [forensic-gap-analysis.md](forensic-gap-analysis.md).
 - VERIFIED (code: `src/ichnos/playbooks/detection.py`): browser network reporting groups by program filename and time, and states that it does not attribute a connection to an exact process instance or reveal the queried name.
 - Browser-history parsers remain in Phase 2 as optional plugins, in line with the system-first decision.

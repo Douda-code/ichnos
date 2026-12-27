@@ -39,11 +39,14 @@
 - TODO (author): add evidence deduplication before counts, schema/collector-version tracking, and format-drift warnings.
 - TODO (author): evaluate the deterministic playbook against scenario answer keys before comparing an AI investigator with it.
 
-## Next (Phase 2)
+## Next (Phase 2 — Revised before AI)
 
-Remaining Phase 2 items (see [docs/plan.md](plan.md)):
+See [forensic-gap-analysis.md](forensic-gap-analysis.md) and [docs/plan.md](plan.md) for the revised Phase 2A–2C plan before Phase 3 AI:
 
-1. Add optional Chromium-family browser-history parser plugins (pending format verification) and optional hash lookup.
+1. **Phase 2A (Native Telemetry & Coverage Truth):** Sysmon IDs `8, 10, 16, 19–21, 23/26, 25`; PowerShell `4104`; Security/System `4624, 4625, 4688, 4697/7045, 4698, 4720/4732`; true oldest `.evtx` record and Sysmon rule-coverage inspection.
+2. **Phase 2B (Retroactive, Offline & 3rd-Party Adapters):** Optional Chromium-family `History` plugin (`downloads`, `downloads_url_chains`, `visits`), Prefetch/LNK/WMI/BITS/Shimcache/Amcache triage, `collect-offline` bundle import, PE/file metadata extraction, optional L2 hash lookup, and opt-in `tshark`/`nmap` CLI adapters.
+3. **Phase 2C (Evidence Graph, Deduplication & Behavioral Rules):** SQLite indexes + `events_for_user` pivot, burst/duplicate collapsing, typed `facts.py` Structured Evidence Graph, expanded data-driven baseline, and LOLBin/unsigned-binary/injection/persistence/auth rules.
+4. **Phase 3 (AI, Control Interface, Live Detector & Lockdown):** `ichnos ask`/`shell` (+ optional loopback UI), optional AI investigators over the Evidence Graph, `watch` live detector (notify-only default), and reversible `L3` `lockdown` with rollback manifests.
 
 Browser-history parsers are moved to Phase 2 as optional plugins; Chromium family first, pending format verification.
 
