@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from ichnos.collectors.defender import _parse_defender_system_time
 from ichnos.collectors.sysmon import ReadResult, _require, _split_event_xml
+from ichnos.sanitize import bound_raw_evidence, clean_text
 from ichnos.schema.event import Event
 
 _NS = "http://schemas.microsoft.com/win/2004/08/events/event"
@@ -62,7 +63,7 @@ def parse_winlog_xml(xml: str) -> Event | None:
     }
 
     security = system.find(f"{_T}Security")
-    details: dict[str, str] = {"event_channel": event_channel}
+    details: dict[str, str] = {"event_channel": clean_text(event_channel, 120)}
     cleared_channel = "Security" if event_id == 1102 else fields.get("Channel", "")
     _add_detail(details, "cleared_channel", cleared_channel)
     _add_detail(details, "actor_domain", fields.get("SubjectDomainName", ""))
@@ -79,17 +80,20 @@ def parse_winlog_xml(xml: str) -> Event | None:
 
     unique_time = re.sub(r"[^A-Za-z0-9]", "", system_time)
     user = fields.get("SubjectUserName", "") or None
+    raw, raw_truncated = bound_raw_evidence(xml)
+    if raw_truncated:
+        details["raw_xml_truncated"] = "true"
     return Event(
-        event_id=f"winlog:{computer}:{event_channel}:{record_id}:{unique_time}",
+        event_id=f"winlog:{clean_text(computer, 255)}:{event_channel[:120]}:{record_id}:{unique_time}",
         timestamp=timestamp,
-        host=computer,
+        host=clean_text(computer, 255),
         source="windows_eventlog",
         source_event_id=event_id,
         category="log_cleared",
-        user=user,
+        user=clean_text(user, 255) if user else None,
         details=details,
         # Raw XML may contain account names and SIDs; never send it to an LLM or external service.
-        raw=xml,
+        raw=raw,
     )
 
 
@@ -97,6 +101,8 @@ def read_winlog_events(max_events: int = 500, encoding: str = "mbcs") -> ReadRes
     events: list[Event] = []
     unsupported = 0
     malformed: list[str] = []
+    channel_counts: dict[str, int] = {}
+    channel_errors: list[str] = []
     for channel, event_id in _CHANNELS:
         args = [
             "wevtutil",
@@ -119,30 +125,49 @@ def read_winlog_events(max_events: int = 500, encoding: str = "mbcs") -> ReadRes
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            malformed.append(f"{channel}: wevtutil timed out after 30 seconds")
+            error = f"{channel}: wevtutil timed out after 30 seconds"
+            malformed.append(error)
+            channel_errors.append(error)
             continue
         except OSError as exc:
-            malformed.append(f"{channel}: {str(exc).strip() or type(exc).__name__}")
+            error = clean_text(f"{channel}: {str(exc).strip() or type(exc).__name__}", 200)
+            malformed.append(error)
+            channel_errors.append(error)
             continue
         if proc.returncode != 0:
-            malformed.append(
-                f"{channel}: {proc.stderr.strip() or f'wevtutil exited {proc.returncode}'}"
+            error = clean_text(
+                f"{channel}: {proc.stderr.strip() or f'wevtutil exited {proc.returncode}'}",
+                200,
             )
+            malformed.append(error)
+            channel_errors.append(error)
             continue
 
-        for chunk in _split_event_xml(proc.stdout):
+        chunks = _split_event_xml(proc.stdout)
+        channel_counts[channel] = len(chunks)
+        for chunk in chunks:
             try:
                 parsed = parse_winlog_xml(chunk)
             except ValueError as exc:
-                malformed.append(str(exc))
+                malformed.append(clean_text(str(exc), 200))
                 continue
             if parsed is None:
                 unsupported += 1
                 continue
             events.append(parsed)
-    return ReadResult(events=events, unsupported=unsupported, malformed=malformed)
+    return ReadResult(
+        events=events,
+        unsupported=unsupported,
+        malformed=malformed,
+        metadata={
+            "channel_record_counts": channel_counts,
+            "event_limit_per_channel": max_events,
+            "limit_reached": any(count >= max_events for count in channel_counts.values()),
+            "channel_errors": channel_errors,
+        },
+    )
 
 
 def _add_detail(details: dict[str, str], key: str, value: str) -> None:
     if value:
-        details[key] = value
+        details[key] = clean_text(value, 1000)

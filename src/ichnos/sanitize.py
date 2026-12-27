@@ -18,6 +18,11 @@ def clean_text(text: str, max_len: int = 300) -> str:
     return normalized[: max_len - 3] + "..."
 
 
+def bound_raw_evidence(text: str, max_len: int = 65536) -> tuple[str, bool]:
+    """Bound locally retained raw evidence without interpreting or redacting it."""
+    return (text[:max_len], len(text) > max_len)
+
+
 def normalize_image(image: str | None) -> str | None:
     """Treat empty or Sysmon '<unknown process>' values as missing identity."""
     if image is None:

@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
 from ichnos.collectors.sysmon import ReadResult, _require, _split_event_xml
-from ichnos.sanitize import strip_url_secrets
+from ichnos.sanitize import bound_raw_evidence, clean_text, strip_url_secrets
 from ichnos.schema.event import Event
 
 _NS = "http://schemas.microsoft.com/win/2004/08/events/event"
@@ -80,7 +80,7 @@ def parse_defender_xml(xml: str) -> Event | None:
     for key, field_name in _DETAIL_MAP.items():
         value = fields.get(field_name, "").strip()
         if value:
-            details[key] = value
+            details[key] = clean_text(value, 1000)
 
     user = fields.get("Detection User", "").strip() or None
     pid, path_details = _parse_path_details(fields.get("Path", ""))
@@ -94,11 +94,14 @@ def parse_defender_xml(xml: str) -> Event | None:
         pid = None
         details = {}
         for key, value in _parse_5007_details(fields).items():
-            details[key] = value
+            details[key] = clean_text(value, 1000)
+        raw, raw_truncated = bound_raw_evidence(xml)
+        if raw_truncated:
+            details["raw_xml_truncated"] = "true"
         return Event(
-            event_id=f"defender:{computer}:{record_id}:{unique_time}",
+            event_id=f"defender:{clean_text(computer, 255)}:{record_id}:{unique_time}",
             timestamp=timestamp,
-            host=computer,
+            host=clean_text(computer, 255),
             source="defender",
             source_event_id=event_id,
             category="defender_config_change",
@@ -107,23 +110,26 @@ def parse_defender_xml(xml: str) -> Event | None:
             process_guid=None,
             user=None,
             details=details,
-            raw=xml,
+            raw=raw,
         )
 
+    raw, raw_truncated = bound_raw_evidence(xml)
+    if raw_truncated:
+        details["raw_xml_truncated"] = "true"
     return Event(
-        event_id=f"defender:{computer}:{record_id}:{unique_time}",
+        event_id=f"defender:{clean_text(computer, 255)}:{record_id}:{unique_time}",
         timestamp=timestamp,
-        host=computer,
+        host=clean_text(computer, 255),
         source="defender",
         source_event_id=event_id,
         category=category,
         pid=pid,
         image=None,
         process_guid=None,
-        user=user,
+        user=clean_text(user, 255) if user else None,
         details=details,
         # Raw XML may include secrets and local evidence; never send it to an external service or an LLM.
-        raw=xml,
+        raw=raw,
     )
 
 
@@ -157,17 +163,27 @@ def read_defender_events(
     events: list[Event] = []
     unsupported = 0
     malformed: list[str] = []
-    for chunk in _split_event_xml(proc.stdout):
+    chunks = _split_event_xml(proc.stdout)
+    for chunk in chunks:
         try:
             parsed = parse_defender_xml(chunk)
         except ValueError as exc:
-            malformed.append(str(exc))
+            malformed.append(clean_text(str(exc), 200))
             continue
         if parsed is None:
             unsupported += 1
             continue
         events.append(parsed)
-    return ReadResult(events=events, unsupported=unsupported, malformed=malformed)
+    return ReadResult(
+        events=events,
+        unsupported=unsupported,
+        malformed=malformed,
+        metadata={
+            "queried_record_count": len(chunks),
+            "event_limit": max_events,
+            "limit_reached": len(chunks) >= max_events,
+        },
+    )
 
 
 def _event_data_fields(root: ET.Element) -> dict[str, str]:

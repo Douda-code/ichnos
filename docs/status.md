@@ -1,69 +1,40 @@
 # Ichnos status
 
-## What is built
+## Current implementation snapshot
 
-- VERIFIED (code: `src/ichnos/schema/event.py`): `Event` is a frozen dataclass. It requires a timezone-aware timestamp with a zero UTC offset and copies the outer `details` dict on creation; nested `details` values remain mutable.
-- VERIFIED (code: `src/ichnos/store/sqlite_store.py`, `src/ichnos/integrity.py`): `SQLiteStore` has `add`, `add_many`, `add_new`, `get`, `events_in_window`, `events_for_process`, `events_for_source`, `event_time_bounds`, `category_counts`, `latest_detail_timestamp`, `record_collection_run`, `collection_runs`, `latest_config_hash`, and hash-chain verification (`verify_event_chain`, `verify_audit_chain`, `verify_integrity`); it uses parameterized SQL, serializes timestamps as fixed-width UTC text, and exposes insert/read methods without update/delete methods. `add_new` uses `INSERT ... ON CONFLICT(event_id) DO NOTHING` so only primary-key duplicates are suppressed.
-- VERIFIED (code: `src/ichnos/query/api.py`): the query layer has `events_in_window`, `events_for_process`, `events_for_source`, `events_for_file`, `events_for_program`, `events_for_destination`, `event_time_bounds`, `category_counts`, `latest_detail_timestamp`, `ancestors`, `process_tree`, `process_for_detection`, `process_end`, `process_for_log_clear`, and `detection_chain`. Detection chains include caveats for missing process matches, sensor-health events, and matching Defender setting changes.
-- VERIFIED (code: `src/ichnos/collectors/sysmon.py`): the Sysmon collector parses IDs 1, 3, 4, 5, 11, 12, 13, 15, 22, and 255 into process create/network connect/sensor state/process termination/file/registry/stream/DNS/sensor-health events, and `read_sysmon_config_identity` reads active Sysmon config hashes via `sysmon64`/`sysmon -c` when available.
-- VERIFIED (code: `src/ichnos/collectors/defender.py`): the Defender collector parses IDs 1116, 1117, and 5007 into `defender_detection`, `defender_action`, and `defender_config_change`.
-- VERIFIED (code: `src/ichnos/collectors/winlog.py`): the Windows event-log collector queries only Security 1102 and System 104 log-clear records.
-- VERIFIED (code: `src/ichnos/collectors/download_tags.py`): the download-tag collector scans eligible top-level files for Zone.Identifier metadata and can optionally hash bounded file contents.
-- VERIFIED (code: `src/ichnos/collectors/services.py`, `src/ichnos/collectors/scheduled_tasks.py`): read-only Windows services (`psutil.win_service_iter`) and scheduled tasks (`schtasks /Query /XML ONE`) collectors enumerate entries into `service_entry` and `scheduled_task` events while reporting permission failures and empty results.
-- VERIFIED (code: `src/ichnos/collectors/wfp.py`, `src/ichnos/collectors/registry.py`): Security Filtering Platform events 5156 (`wfp_connection`) and 5154 (`wfp_listen`) parse device paths, PIDs, directions, addresses, ports, and protocols; `filtering_platform` is opt-in only, discloses high-volume impact, checks `Filtering Platform Connection` audit policy, and provides prior-policy capture/restore helpers.
-- VERIFIED (code: `src/ichnos/ingest.py`): `ingest_sysmon`, `ingest_defender`, `ingest_winlog`, and `ingest_download_tags` return ingestion reports; `ingest_all` continues after per-source errors.
-- VERIFIED (code: `src/ichnos/config.py`): frozen `Settings` loads optional TOML overrides, resolves the default database under the Ichnos data directory, and records warnings for invalid values.
-- VERIFIED (code: `src/ichnos/collectors/registry.py`, `src/ichnos/ingest.py`): enabled sources are described in one collector registry; `ingest_all` records per-source errors and continues with remaining sources.
-- VERIFIED (code: `src/ichnos/cli.py`): `ichnos collect`, `ichnos report`, and `ichnos status` provide local human-readable collection, detection reports, and database summaries through `Query`.
-- VERIFIED (code: `src/ichnos/playbooks/detection.py`, `src/ichnos/sanitize.py`): `run_detection_playbook` creates an evidence timeline and caveats; `run_detection_playbooks` groups detection events by `detection_id` and makes events without an ID separate reports; `render_report` sanitizes output through `clean_text`/`_clean`, and `TimelineEntry.source` preserves `event.source`.
-- VERIFIED (code: `src/ichnos/findings/`, `src/ichnos/coverage.py`): deterministic findings rules record evidence IDs, strength, benign alternatives, follow-up, routine-activity notes, and recorder coverage. Coverage uses successful/failed collection runs and per-source recording intervals rather than inferring coverage from bracketing event timestamps; it includes Sysmon, Defender, Windows event logs, Zone.Identifier, WFP, services, scheduled tasks, and targeted analysis. Service and task findings require their respective collectors. The baseline downgrades matches without removing findings.
-- VERIFIED (code: `src/ichnos/cli.py`): `ichnos investigate --days 7` runs the findings engine on each Defender detection group or on one window anchor when none are present.
-- VERIFIED (code: `src/ichnos/tools/`): the tool registry describes each capability, target, cost, read-only state, privacy note, parameters, and implementation status. Level 0 reads recorded evidence; level 1 inspects live state; level 2 analyzes a named target; level 3 changes system state. Calls are refused above the configured `granted_level` and planned tools remain unavailable.
-- VERIFIED (code: `src/ichnos/tools/audit.py`, `src/ichnos/store/sqlite_store.py`): every tool-call attempt appends an audit record to the same SQLite database; the public store API exposes append and bounded list reads without update/delete methods.
-- VERIFIED (code: `src/ichnos/cli.py`): `ichnos tools` lists capabilities and permission eligibility; `ichnos audit --limit 20` displays recent tool-call records.
-- Findings rules (`src/ichnos/findings/rules.py`): `av_detection`, `download_source`, `threat_setting_changed`, `persistence_writes`, `log_cleared`, `recorder_gaps`, `process_activity`, `network_activity`, and `system_changes`, covering A–D checks with Step E disclosure in investigation limits (`src/ichnos/findings/engine.py`).
-- VERIFIED (code: `src/ichnos/findings/scenarios.py`, `docs/scenarios/`, `tests/test_scenarios.py`): scenario answer keys and `score_investigation` validate deterministic investigations against Scenario 1 (7-Zip install), Scenario 2 (EICAR + Allow), and Scenario 3 (log clear + service + recorder gap), including the expected answered/partly/missing status.
-- VERIFIED (code: `tests/test_playbook.py`): a guard test checks summaries, lineage, the rendered timeline, and raw XML for selected forbidden words/content. It does not check caveats or prove every unsafe change would be caught.
-- VERIFIED (code: `src/ichnos/live.py`, `src/ichnos/tools/registry.py`, `src/ichnos/cli.py`): opt-in Level 1 live snapshot (`live_processes`, `live_connections`, `startup_items`, and `ichnos snapshot`) captures bounded, UTC-timestamped snapshots of running processes (`psutil`), network connections/listeners with owning PIDs, and Windows Run/RunOnce/Startup-folder entries while reporting unavailable fields/sources.
-- VERIFIED (code: `src/ichnos/targeted.py`, `src/ichnos/tools/registry.py`, `src/ichnos/tools/runner.py`): L1 `scan_download_tags` and L2 named-target tools (`hash_file`, `signature_check`, `yara_scan`) validate regular non-symlink targets, hash before analysis, enforce permission levels and bounds, audit every call, and persist L2 outputs as `tool_analysis` events (`source="targeted_analysis"`).
-- VERIFIED (tests): `python -m pytest -q` passes 188 tests.
+- VERIFIED (code: `src/ichnos/schema/event.py`): `Event` is a frozen dataclass; timestamps must be timezone-aware UTC and the outer `details` mapping is copied, but nested values remain mutable.
+- VERIFIED (code: `src/ichnos/store/sqlite_store.py`, `src/ichnos/integrity.py`): SQLite event and tool-audit records are append-only through the public store API and use SHA-256 hash chains; integrity verification is available. `add_new` suppresses only duplicate `event_id` conflicts.
+- VERIFIED (code: `src/ichnos/query/api.py`): time-window, process/source, file, program, destination, ancestry/tree, detection, termination, log-clear and time-bound queries are implemented. There is no `events_for_user` or `events_for_pid_near` pivot; indexes cover timestamp, process GUID, parent GUID, category and chain sequence.
+- VERIFIED (code: `src/ichnos/collectors/sysmon.py`): supported Sysmon IDs are 1–5, 8, 10–16, 19–23, 25, 26 and 255. IDs 2 and 14 are fixture-backed; other unmapped IDs are reported unsupported.
+- VERIFIED (code: `src/ichnos/collectors/defender.py`, `winlog.py`, `windows_telemetry.py`, `wfp.py`): Defender 1116/1117/5007, log clears 1102/104, PowerShell 4104, Security 4624/4625/4688/4697/4698/4720/4732, System 7045, and opt-in WFP 5156/5154 are parsed. Security audit settings and PowerShell Script Block Logging are read-only checked; no policy is changed.
+- VERIFIED (code: `src/ichnos/collectors/download_tags.py`, `services.py`, `scheduled_tasks.py`, `live.py`): bounded Zone.Identifier scanning, read-only service/task enumeration, and opt-in process/connection/listener/startup snapshots are implemented. Historical Prefetch, Amcache, browser-history, and general disk-artifact collectors are not.
+- VERIFIED (code: `src/ichnos/coverage.py`, `src/ichnos/ingest.py`, `src/ichnos/store/sqlite_store.py`): per-source collection runs persist observed event bounds/counts, event limits, oldest retained channel records (or explicit unknown/empty/error), policy state, and a best-effort Sysmon config/rule-group summary. The collection-run hash chain protects this metadata. Config hash, known event-ID mappings and actual observations are distinct; a hash does not imply rule or event coverage.
+- VERIFIED (code: `src/ichnos/findings/rules.py`, `baseline.py`, `engine.py`): deterministic rules cover Defender detection/action, download provenance, Defender setting changes, persistence writes, log clearing, recorder gaps, process/network activity, system changes and targeted-analysis results. Findings include evidence IDs, coverage, caveats and alternatives. Baseline currently has two lab entries.
+- VERIFIED (code: `src/ichnos/findings/facts.py`): the facts helper currently relates processes; a typed cross-source evidence graph and entity resolution are not implemented. Event deduplication/burst collapsing is also not implemented.
+- VERIFIED (code: `src/ichnos/findings/scenarios.py`, `docs/scenarios/`): three scenario answer keys and deterministic scoring exist (7-Zip install; EICAR + Allow; log clear + service + recorder gap).
+- VERIFIED (code: `src/ichnos/tools/`, `targeted.py`, `cli.py`): permission-gated L0–L3 tool registry, audited calls, L1 live/Zone.Identifier tools, L2 named-file hash/signature/YARA tools, planned-but-refused L3 actions, and CLI commands for collect/report/investigate/status/tools/audit/snapshot/checkpoint/verify-checkpoint exist. No L3 response action is implemented.
+- VERIFIED (code: `src/ichnos/playbooks/detection.py`, `sanitize.py`): deterministic Defender reports use bounded/cleaned display text; raw XML is retained in storage and must not be sent externally.
 
-## What is in progress
+## Latest local validation
 
-- VERIFIED (code: `src/ichnos/playbooks/detection.py`): deterministic Defender detection reports, including process correlation, DNS-by-host matching, and network grouping by program filename and time, are implemented.
-- TODO (author): describe any active work that is not represented in the repository yet.
+Latest Phase 2A validation: focused Windows telemetry/Sysmon/coverage/plumbing/integrity/findings tests passed (87 tests); the full suite passed (207 tests). A wheel build from a temporary source copy also succeeded with Python 3.12, setuptools 81.0.0, and wheel 0.46.3. The checked-in `.venv` lacks the `build` frontend; the build used the available system Python packaging tools without changing repository dependencies.
 
-## Next steps
+The source also built `ichnos-0.1.0-py3-none-any.whl` successfully on 2026-12-27 with Python 3.12.10 and the available system setuptools/wheel, using a temporary copy. The checked-in `.venv` lacks setuptools and wheel, so packaging was not run from that environment.
 
-- TODO (author): add services, scheduled tasks, and persistence snapshots; browser history is moved to Phase 2 as an optional plugin. See `stage-needs.md`.
-- TODO (author): add evidence deduplication before counts, schema/collector-version tracking, and format-drift warnings.
-- TODO (author): evaluate the deterministic playbook against scenario answer keys before comparing an AI investigator with it.
+## Roadmap status
 
-## Next (Phase 2 — Revised before AI)
+- **Complete foundation:** deterministic collection, storage/query, findings and coverage reporting, opt-in live/targeted tools, audit/integrity chains, and scenario scoring are present.
+- **Phase 2A implemented foundation:** bounded PowerShell 4104 and selected Security/System events; Sysmon IDs 2 and 14; source-specific categories and registration; read-only channel/audit-policy checks; oldest-retained channel-record queries; separated config identity, known rule-group mappings, observations and record bounds; coverage caveats and focused tests. Representative Windows-host/configuration validation remains unverified.
+- **Phase 2B proposal:** question-driven offline artifacts (Chromium history, Prefetch, LNK/Jump Lists, WMI subscriptions, BITS, Shimcache/Amcache), offline bundle import, lightweight PE/document metadata, and optional user-consented external lookup/adapters. These are proposals, not implemented capabilities.
+- **Phase 2C proposal:** add query indexes/pivots only where profiling supports them; deduplicate without losing provenance; evolve `facts.py` into typed cross-source entity relationships; expand the documented baseline; add behavioral rules for uncovered behaviors and new telemetry; extend scenario keys.
+- **Phase 3 proposal:** optional AI strictly over bounded, cited findings/facts (never raw XML), benchmarked against deterministic scenario answers; later `ask`/shell/UI, notify-only watch, reversible approved L3 actions, encryption and packaging hardening. None is currently implemented.
 
-See [forensic-gap-analysis.md](forensic-gap-analysis.md) and [docs/plan.md](plan.md) for the revised Phase 2A–2C plan before Phase 3 AI:
-
-1. **Phase 2A (Native Telemetry & Coverage Truth):** Sysmon IDs `8, 10, 16, 19–21, 23/26, 25`; PowerShell `4104`; Security/System `4624, 4625, 4688, 4697/7045, 4698, 4720/4732`; true oldest `.evtx` record and Sysmon rule-coverage inspection.
-2. **Phase 2B (Retroactive, Offline & 3rd-Party Adapters):** Optional Chromium-family `History` plugin (`downloads`, `downloads_url_chains`, `visits`), Prefetch/LNK/WMI/BITS/Shimcache/Amcache triage, `collect-offline` bundle import, PE/file metadata extraction, optional L2 hash lookup, and opt-in `tshark`/`nmap` CLI adapters.
-3. **Phase 2C (Evidence Graph, Deduplication & Behavioral Rules):** SQLite indexes + `events_for_user` pivot, burst/duplicate collapsing, typed `facts.py` Structured Evidence Graph, expanded data-driven baseline, and LOLBin/unsigned-binary/injection/persistence/auth rules.
-4. **Phase 3 (AI, Control Interface, Live Detector & Lockdown):** `ichnos ask`/`shell` (+ optional loopback UI), optional AI investigators over the Evidence Graph, `watch` live detector (notify-only default), and reversible `L3` `lockdown` with rollback manifests.
-
-Browser-history parsers are moved to Phase 2 as optional plugins; Chromium family first, pending format verification.
+See [plan.md](plan.md) for the master roadmap and [forensic-gap-analysis.md](forensic-gap-analysis.md) for evidence and proposals.
 
 ## Known limitations
 
-- VERIFIED (data): Sysmon can omit events because of its active configuration, queue drops, and circular log retention. “No event” does not establish that an action did not occur.
-- VERIFIED (code: `src/ichnos/collectors/sysmon.py`): the parser currently supports IDs 1, 3, 4, 5, 11, 12, 13, 15, 22, and 255. Other IDs are counted as unsupported by ingest.
-- VERIFIED (data): browser name lookups may not appear as Sysmon ID 22 events; observed network events identify destination addresses, and `DestinationHostname` was a reverse lookup rather than the requested name.
-- VERIFIED (code: `src/ichnos/sanitize.py`, `src/ichnos/collectors/sysmon.py`, `src/ichnos/playbooks/detection.py`): `<unknown process>` in Sysmon `Image`/`ParentImage` is normalized to `None` (missing identity) at parse time and in downstream playbook/tool/baseline consumers.
-- VERIFIED (code: `src/ichnos/store/sqlite_store.py`): `add_new` uses `INSERT ... ON CONFLICT(event_id) DO NOTHING`, so non-duplicate constraint errors are no longer silently counted as duplicates.
-- VERIFIED (code: `src/ichnos/collectors/sysmon.py`, `src/ichnos/collectors/defender.py`, `src/ichnos/integrity.py`): collector output retains raw XML, which can contain sensitive data. The playbook and findings renderer avoid printing raw XML; the SQLite event and audit tables are protected by SHA-256 hash chains for tamper detection, while database encryption at rest remains planned.
-- TODO (author): add any further limitations established by current lab runs.
-
-## Master plan
-
-See [plan.md](plan.md) for the product scope, architecture, safeguards, and roadmap.
-
-## Usage
-
-Install the project in editable mode (`python -m pip install -e .`), then run `ichnos collect`, `ichnos report --days 7`, or `ichnos status`. Use `--db PATH` to select a database and `--config PATH` to load a TOML settings file. By default, settings and `ichnos.db` live under `%LOCALAPPDATA%\Ichnos` on Windows or `~/.ichnos` elsewhere; the optional config file is `config.toml` in that data directory.
+- Missing events do not establish that an action did not occur: sources are config-dependent, logs rotate, queues can drop events, and collection intervals may be incomplete.
+- Parser support does not mean the active Sysmon configuration records that event type.
+- Browser DNS/network attribution can be incomplete or approximate; network reporting may group by program and time rather than exact process instance.
+- Raw XML may contain sensitive values. Selected parsed URL fields are sanitized, but retained raw XML is not redacted; database encryption at rest is not implemented.
+- Hash chains detect changes relative to stored chain metadata but do not protect the database or keys from an attacker with local access. External checkpoints help only when safely retained outside the device.

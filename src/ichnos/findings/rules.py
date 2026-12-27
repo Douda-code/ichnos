@@ -544,7 +544,13 @@ def network_activity(query: Query, anchor: Anchor, coverage: CoverageReport) -> 
 
 
 def system_changes(query: Query, anchor: Anchor, coverage: CoverageReport) -> RuleResult:
-    required = ("sysmon", "windows_services", "scheduled_tasks")
+    required = (
+        "sysmon",
+        "windows_services",
+        "scheduled_tasks",
+        "windows_security",
+        "windows_system",
+    )
     related = related_processes(query, anchor)
     guids = {proc.process_guid for proc in related if proc.process_guid}
     end = anchor.end + timedelta(seconds=600)
@@ -553,8 +559,16 @@ def system_changes(query: Query, anchor: Anchor, coverage: CoverageReport) -> Ru
         ev for ev in query.events_in_window(anchor.start, end, category="file_create")
         if (not guids and anchor.kind == "window") or ev.process_guid in guids
     ][:15]
-    service_events = query.events_in_window(anchor.start, anchor.end, category="service_entry")[:15]
-    task_events = query.events_in_window(anchor.start, anchor.end, category="scheduled_task")[:15]
+    service_events = [
+        event
+        for category in ("service_entry", "security_service_install", "system_service_install")
+        for event in query.events_in_window(anchor.start, anchor.end, category=category)
+    ][:15]
+    task_events = [
+        event
+        for category in ("scheduled_task", "security_task_create")
+        for event in query.events_in_window(anchor.start, anchor.end, category=category)
+    ][:15]
 
     findings: list[Finding] = []
     if file_events:
@@ -576,13 +590,31 @@ def system_changes(query: Query, anchor: Anchor, coverage: CoverageReport) -> Ru
         source_requirements = tuple(
             source
             for present, source in (
-                (bool(service_events), "windows_services"),
-                (bool(task_events), "scheduled_tasks"),
+                (
+                    any(event.category == "service_entry" for event in service_events),
+                    "windows_services",
+                ),
+                (
+                    any(event.category == "scheduled_task" for event in task_events),
+                    "scheduled_tasks",
+                ),
+                (
+                    any(event.category == "security_service_install" or event.category == "security_task_create" for event in combined),
+                    "windows_security",
+                ),
+                (
+                    any(event.category == "system_service_install" for event in combined),
+                    "windows_system",
+                ),
             )
             if present
         )
         labels = [
-            ev.details.get("service_name") or ev.details.get("task_name") or ev.category
+            ev.details.get("service_name")
+            or ev.details.get("task_name")
+            or ev.details.get("servicename")
+            or ev.details.get("taskname")
+            or ev.category
             for ev in combined
         ]
         findings.append(

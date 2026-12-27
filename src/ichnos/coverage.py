@@ -23,7 +23,18 @@ _SOURCES = (
     "windows_services",
     "scheduled_tasks",
     "targeted_analysis",
+    "powershell_operational",
+    "windows_security",
+    "windows_system",
 )
+_EVENT_LOG_SOURCES = {
+    "sysmon",
+    "defender",
+    "windows_eventlog",
+    "powershell_operational",
+    "windows_security",
+    "windows_system",
+}
 _WINDOWS_CLEAR_CHANNELS = {"security", "system", "application"}
 
 
@@ -41,6 +52,7 @@ class SourceCoverage:
     failed_runs: int
     last_successful_run: datetime | None
     recording_intervals: tuple[tuple[datetime, datetime], ...]
+    source_metadata: dict[str, object]
 
 
 @dataclass(frozen=True)
@@ -138,6 +150,11 @@ def coverage_for_window(
             (run["completed_at"] for run in successful if isinstance(run.get("completed_at"), datetime)),
             default=None,
         )
+        latest_metadata = (
+            runs[0].get("source_metadata", {})
+            if runs and isinstance(runs[0].get("source_metadata"), dict)
+            else {}
+        )
 
         interval_covers_window = _intervals_cover(intervals, start, end)
         interval_overlaps_window = any(left < end and right >= start for left, right in intervals)
@@ -186,6 +203,96 @@ def coverage_for_window(
                 "but event timestamps alone do not prove a successful collection."
             )
 
+        if source in _EVENT_LOG_SOURCES:
+            if isinstance(latest_metadata, dict) and latest_metadata.get("limit_reached") is True:
+                reasons.append("The collector reached its configured event limit; older matching records may be omitted.")
+                if status != "unknown":
+                    status = "partial"
+            retention = latest_metadata.get("retention") if isinstance(latest_metadata, dict) else None
+            retention_records = retention if isinstance(retention, list) else [retention]
+            channel_results = [item for item in retention_records if isinstance(item, dict)]
+            if not channel_results or any(item.get("status") != "known" for item in channel_results):
+                reasons.append("The actual oldest retained event-log record is unknown or unavailable.")
+                if status == "covered":
+                    status = "partial"
+            else:
+                oldest_retained = min(
+                    (
+                        _parse_metadata_time(item.get("oldest_timestamp"))
+                        for item in channel_results
+                        if item.get("oldest_timestamp")
+                    ),
+                    default=None,
+                )
+                if oldest_retained is None:
+                    reasons.append("The actual oldest retained event-log timestamp is unavailable.")
+                    if status == "covered":
+                        status = "partial"
+                elif oldest_retained > start:
+                    reasons.append(
+                        f"The oldest retained event-log record is {_format_time(oldest_retained)}, after the requested window began."
+                    )
+                    if status != "unknown":
+                        status = "partial"
+                for channel_result in channel_results:
+                    if channel_result.get("error"):
+                        reasons.append(
+                            "Event-log retention query failed: "
+                            + str(channel_result.get("error"))[:200]
+                        )
+
+        if source == "windows_security" and isinstance(latest_metadata, dict):
+            policies = latest_metadata.get("audit_policy")
+            event_policy = latest_metadata.get("event_policy")
+            if isinstance(policies, dict) and isinstance(event_policy, dict):
+                incomplete: list[str] = []
+                for event_id, policy_name in event_policy.items():
+                    policy = policies.get(str(policy_name))
+                    required_flag = "failure_enabled" if str(event_id) == "4625" else "success_enabled"
+                    if not isinstance(policy, dict) or policy.get(required_flag) is not True:
+                        incomplete.append(f"{event_id}/{policy_name}")
+                if incomplete:
+                    reasons.append(
+                        "Security audit-policy coverage is disabled or unknown for "
+                        + ", ".join(incomplete)
+                        + "; existing records were still queried."
+                    )
+                    if status == "covered":
+                        status = "partial"
+            command_line_policy = latest_metadata.get("command_line_audit_policy")
+            if not isinstance(command_line_policy, dict) or command_line_policy.get("enabled") is not True:
+                reasons.append("Security 4688 command-line inclusion policy is disabled or unknown; process records may omit command text.")
+                if status == "covered":
+                    status = "partial"
+
+        if source == "powershell_operational" and isinstance(latest_metadata, dict):
+            if latest_metadata.get("coverage_note"):
+                reasons.append(str(latest_metadata["coverage_note"]))
+                if status == "covered":
+                    status = "partial"
+            script_policy = latest_metadata.get("script_block_audit_policy")
+            if not isinstance(script_policy, dict) or script_policy.get("enabled") is not True:
+                reasons.append("PowerShell Script Block Logging policy is disabled or unknown; absence of 4104 records is not evidence of no script activity.")
+                if status == "covered":
+                    status = "partial"
+
+        if source == "sysmon" and isinstance(latest_metadata, dict):
+            config = latest_metadata.get("sysmon_config")
+            if not isinstance(config, dict) or not isinstance(config.get("rule_coverage"), dict):
+                reasons.append("Active Sysmon event-rule coverage is unknown; a config identity/hash alone does not identify enabled event classes.")
+                if status == "covered":
+                    status = "partial"
+            else:
+                coverage_summary = config["rule_coverage"]
+                groups = coverage_summary.get("groups", {})
+                known = coverage_summary.get("known_event_ids", [])
+                unknown = coverage_summary.get("unknown_rule_groups", [])
+                reasons.append(
+                    f"Sysmon config hash identifies a configuration, while {len(known)} event IDs have known rule-group mappings and {len(unknown)} groups are unmapped; rule filters remain conditional."
+                )
+                if status == "covered":
+                    status = "partial"
+
         if source == "sysmon" and status == "covered" and interests:
             status = "partial"
         if source == "zone_identifier" and status == "covered":
@@ -228,6 +335,7 @@ def coverage_for_window(
                 failed_runs=len(failed),
                 last_successful_run=last_successful_run,
                 recording_intervals=intervals,
+                source_metadata=latest_metadata if isinstance(latest_metadata, dict) else {},
             )
         )
 
@@ -288,3 +396,15 @@ def _unique_events(events: list[Event]) -> list[Event]:
 
 def _format_time(value: datetime) -> str:
     return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _parse_metadata_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        return None
+    return parsed

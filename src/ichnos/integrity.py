@@ -113,6 +113,7 @@ def canonical_collection_run_payload(
     inserted: int,
     duplicates: int,
     errors_json: str,
+    source_metadata_json: str | None = None,
 ) -> bytes:
     """Serialize one collection_runs entry canonically for hash-chain verification."""
     record = {
@@ -130,6 +131,8 @@ def canonical_collection_run_payload(
         "duplicates": int(duplicates),
         "errors_json": errors_json,
     }
+    if source_metadata_json is not None:
+        record["source_metadata_json"] = source_metadata_json
     return json.dumps(record, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 

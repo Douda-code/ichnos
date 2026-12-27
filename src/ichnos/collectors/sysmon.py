@@ -6,11 +6,11 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from ichnos.sanitize import normalize_image, parse_zone_fields
+from ichnos.sanitize import bound_raw_evidence, clean_text, normalize_image, parse_zone_fields
 from ichnos.schema.event import Event
 
 _NS = "http://schemas.microsoft.com/win/2004/08/events/event"
@@ -18,6 +18,7 @@ _T = f"{{{_NS}}}"
 _UTC_FMT = "%Y-%m-%d %H:%M:%S.%f"
 _CATEGORY = {
     1: "process_create",
+    2: "file_time_change",
     4: "sensor_state",
     5: "process_terminate",
     3: "network_connect",
@@ -26,6 +27,7 @@ _CATEGORY = {
     11: "file_create",
     12: "registry_change",
     13: "registry_set",
+    14: "registry_rename",
     15: "file_stream",
     16: "config_change",
     19: "wmi_event",
@@ -61,6 +63,7 @@ class ReadResult:
     events: list[Event]
     unsupported: int
     malformed: list[str]
+    metadata: dict[str, object] = field(default_factory=dict)
 
 
 def parse_sysmon_xml(xml: str) -> Event | None:
@@ -80,7 +83,7 @@ def parse_sysmon_xml(xml: str) -> Event | None:
     try:
         sysmon_id = int(event_id_text)
     except ValueError as exc:
-        raise ValueError(f"invalid System.EventID: {event_id_text!r}") from exc
+        raise ValueError("invalid System.EventID") from exc
     category = _CATEGORY.get(sysmon_id)
     if category is None:
         return None
@@ -120,16 +123,19 @@ def parse_sysmon_xml(xml: str) -> Event | None:
         version = fields.get("Version")
         schema_version = fields.get("SchemaVersion")
         if state is not None:
-            details["state"] = state[:50]
+            details["state"] = clean_text(state, 50)
         if version:
-            details["sysmon_version"] = version
+            details["sysmon_version"] = clean_text(version, 100)
         if schema_version:
-            details["schema_version"] = schema_version
+            details["schema_version"] = clean_text(schema_version, 100)
         if service_process_id:
             # This is the Sysmon service PID; it changes when the service restarts.
             details["service_process_id"] = service_process_id
     elif sysmon_id == 1:
-        command_line = fields.get("CommandLine")
+        command_line_value = fields.get("CommandLine", "")
+        command_line = clean_text(command_line_value, 8192) if command_line_value else None
+        if len(command_line_value) > 8192:
+            details["command_line_truncated"] = "true"
         parent_guid = fields.get("ParentProcessGuid")
         parent_image = normalize_image(fields.get("ParentImage"))
         md5, sha256, imp = _split_hashes(fields.get("Hashes", ""))
@@ -166,7 +172,7 @@ def parse_sysmon_xml(xml: str) -> Event | None:
             raise ValueError("missing EventData TargetObject")
         details = {
             "event_type": fields.get("EventType", ""),
-            "target_object": target_object,
+            "target_object": clean_text(target_object, 1000),
         }
         if details["event_type"] == "":
             del details["event_type"]
@@ -178,10 +184,32 @@ def parse_sysmon_xml(xml: str) -> Event | None:
         if sysmon_id == 13:
             value_data = fields.get("Details", "")
             if value_data != "":
-                details["value_data"] = value_data[:1000]
+                details["value_data"] = clean_text(value_data, 1000)
                 # Registry value payloads can be long/binary-like; keep evidence but enforce bounded size.
                 if len(value_data) > 1000:
                     details["value_data_truncated"] = "true"
+    elif sysmon_id == 2:
+        target_filename = fields.get("TargetFilename")
+        if not target_filename:
+            raise ValueError("missing EventData TargetFilename")
+        details = _details_from(fields, _COMMON_TOP)
+        details = {key: clean_text(value, 1000) for key, value in details.items()}
+    elif sysmon_id == 14:
+        target_object = fields.get("TargetObject")
+        new_name = fields.get("NewName")
+        if not target_object or not new_name:
+            raise ValueError("missing EventData TargetObject or NewName")
+        details = _details_from(
+            fields,
+            _COMMON_TOP | {"TargetObject", "NewName", "EventType"},
+        )
+        details.update(
+            {
+                "target_object": clean_text(target_object, 1000),
+                "new_name": clean_text(new_name, 1000),
+                "event_type": "rename",
+            }
+        )
     elif sysmon_id == 8:
         process_guid = fields.get("SourceProcessGuid") or None
         pid = _optional_int(fields.get("SourceProcessId"), "SourceProcessId")
@@ -255,7 +283,7 @@ def parse_sysmon_xml(xml: str) -> Event | None:
         if error_id:
             details["sysmon_error_id"] = error_id
         if description:
-            details["description"] = description
+            details["description"] = clean_text(description, 1000)
     else:
         details = _details_from(fields, _COMMON_TOP)
 
@@ -284,24 +312,27 @@ def parse_sysmon_xml(xml: str) -> Event | None:
     else:
         details["timestamp_source"] = "sysmon_utc_time"
 
+    raw, raw_truncated = bound_raw_evidence(xml)
+    if raw_truncated:
+        details["raw_xml_truncated"] = "true"
     return Event(
-        event_id=f"sysmon:{computer}:{record_id}:{unique_time}",
+        event_id=f"sysmon:{clean_text(computer, 255)}:{record_id}:{unique_time}",
         timestamp=timestamp,
-        host=computer,
+        host=clean_text(computer, 255),
         source="sysmon",
         source_event_id=sysmon_id,
         category=category,
         process_guid=process_guid,
         pid=pid,
-        image=image,
+        image=clean_text(image, 1000) if image else None,
         command_line=command_line,
-        user=user,
-        parent_guid=parent_guid,
-        parent_image=parent_image,
+        user=clean_text(user, 255) if user else None,
+        parent_guid=clean_text(parent_guid, 100) if parent_guid else None,
+        parent_image=clean_text(parent_image, 1000) if parent_image else None,
         file_hash=file_hash,
         details=details,
         # Raw XML is evidentiary and may contain secrets; never send it to external services or an LLM.
-        raw=xml,
+        raw=raw,
     )
 
 
@@ -334,17 +365,27 @@ def read_sysmon_events(
     events: list[Event] = []
     unsupported = 0
     malformed: list[str] = []
-    for chunk in _split_event_xml(proc.stdout):
+    chunks = _split_event_xml(proc.stdout)
+    for chunk in chunks:
         try:
             parsed = parse_sysmon_xml(chunk)
         except ValueError as exc:
-            malformed.append(str(exc))
+            malformed.append(clean_text(str(exc), 200))
             continue
         if parsed is None:
             unsupported += 1
             continue
         events.append(parsed)
-    return ReadResult(events=events, unsupported=unsupported, malformed=malformed)
+    return ReadResult(
+        events=events,
+        unsupported=unsupported,
+        malformed=malformed,
+        metadata={
+            "queried_record_count": len(chunks),
+            "event_limit": max_events,
+            "limit_reached": len(chunks) >= max_events,
+        },
+    )
 
 
 def _split_event_xml(text: str) -> list[str]:
@@ -389,7 +430,7 @@ def _parse_utc(text: str) -> datetime:
     try:
         return datetime.strptime(text, _UTC_FMT).replace(tzinfo=timezone.utc)
     except ValueError as exc:
-        raise ValueError(f"invalid UtcTime: {text!r}") from exc
+        raise ValueError("invalid UtcTime") from exc
 
 
 def _parse_system_time(text: str) -> datetime:
@@ -422,7 +463,7 @@ def _optional_int(text: str | None, label: str) -> int | None:
     try:
         return int(text)
     except ValueError as exc:
-        raise ValueError(f"invalid {label}: {text!r}") from exc
+        raise ValueError(f"invalid {label}") from exc
 
 
 def _split_hashes(raw: str) -> tuple[str, str, str]:
@@ -441,7 +482,7 @@ def _split_hashes(raw: str) -> tuple[str, str, str]:
 def _details_from(fields: dict[str, str], exclude: frozenset[str]) -> dict[str, str]:
     # Plain strings only so JSON persistence never sees exotic types.
     skip = exclude | {"UtcTime"}
-    return {k: v for k, v in fields.items() if k not in skip and v != ""}
+    return {k: clean_text(v, 1000) for k, v in fields.items() if k not in skip and v != ""}
 
 
 def _split_target_stream(path: str) -> tuple[str, str | None]:
@@ -462,7 +503,28 @@ def _apply_event15_contents(details: dict[str, str], contents: str) -> None:
 
 
 _SHA256_RE = re.compile(r"\b([A-Fa-f0-9]{64})\b")
-_RULE_LINE_RE = re.compile(r"^\s*-\s*([A-Za-z0-9_]+)\s+onmatch:\s*(include|exclude)\b", re.IGNORECASE)
+_RULE_LINE_RE = re.compile(r"^\s*-\s*([A-Za-z0-9_]+)\s+onmatch\s*[:=]\s*(include|exclude)\b", re.IGNORECASE)
+_RULE_EVENT_IDS = {
+    "processcreate": (1,),
+    "filecreatetime": (2,),
+    "networkconnect": (3,),
+    "processterminate": (5,),
+    "driverload": (6,),
+    "imageload": (7,),
+    "createremotethread": (8,),
+    "rawaccessread": (9,),
+    "processaccess": (10,),
+    "filecreate": (11,),
+    "registryevent": (12, 13, 14),
+    "filecreatestreamhash": (15,),
+    "configurationchange": (16,),
+    "pipeevent": (17, 18),
+    "wmievent": (19, 20, 21),
+    "dnsquery": (22,),
+    "filedelete": (23, 26),
+    "clipboardchange": (24,),
+    "processtampering": (25,),
+}
 
 
 def read_sysmon_config_summary(
@@ -494,25 +556,53 @@ def read_sysmon_config_summary(
         if not output:
             continue
 
-        config_hash: str | None = None
+        reported_config_hash: str | None = None
         rules: dict[str, str] = {}
         for line in output.splitlines():
-            if config_hash is None and "sha256" in line.casefold():
+            if reported_config_hash is None and "sha256" in line.casefold():
                 match = _SHA256_RE.search(line)
                 if match:
-                    config_hash = match.group(1).upper()
+                    reported_config_hash = match.group(1).upper()
             rule_match = _RULE_LINE_RE.match(line)
             if rule_match:
                 rules[rule_match.group(1)] = rule_match.group(2).lower()
 
-        if config_hash is None:
+        config_identity = reported_config_hash
+        identity_kind = "reported_config_sha256" if reported_config_hash else "unknown"
+        if reported_config_hash is None:
             normalized = "\n".join(line.strip() for line in output.splitlines() if line.strip())
             if normalized:
-                config_hash = hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest().upper()
+                config_identity = hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest().upper()
+                identity_kind = "normalized_sysmon_summary_sha256"
+        config_hash = config_identity
 
         return {
             "config_hash": config_hash,
+            "config_identity": config_identity,
+            "config_identity_kind": identity_kind,
+            "reported_config_sha256": reported_config_hash,
             "rules": rules,
+            "rule_coverage": {
+                "groups": {
+                    name: {
+                        "onmatch": mode,
+                        "event_ids": list(_RULE_EVENT_IDS.get(name.casefold(), ())),
+                        "mapping": "known" if name.casefold() in _RULE_EVENT_IDS else "unknown",
+                    }
+                    for name, mode in rules.items()
+                },
+                "known_event_ids": sorted(
+                    {
+                        event_id
+                        for name in rules
+                        for event_id in _RULE_EVENT_IDS.get(name.casefold(), ())
+                    }
+                ),
+                "unknown_rule_groups": sorted(
+                    name for name in rules if name.casefold() not in _RULE_EVENT_IDS
+                ),
+                "meaning": "Rule groups are configuration evidence only; include/exclude rules and filters are conditional, not proof of observed events.",
+            },
         }
     return None
 
@@ -526,5 +616,5 @@ def read_sysmon_config_identity(
     summary = read_sysmon_config_summary(runner=runner, encoding=encoding)
     if summary is None:
         return None
-    config_hash = summary.get("config_hash")
-    return str(config_hash) if config_hash else None
+    identity = summary.get("config_identity")
+    return str(identity) if identity else None

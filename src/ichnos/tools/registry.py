@@ -93,6 +93,24 @@ def _bound(value: str) -> str:
     return clean_text(value)
 
 
+def _safe_metadata(value: object, depth: int = 0) -> object:
+    if depth >= 5:
+        return "[depth limited]"
+    if isinstance(value, dict):
+        return {
+            _bound(str(key))[:80]: _safe_metadata(item, depth + 1)
+            for key, item in list(value.items())[:MAX_ITEMS]
+            if str(key).casefold() not in {"raw", "raw_xml"}
+        }
+    if isinstance(value, (list, tuple)):
+        return [_safe_metadata(item, depth + 1) for item in value[:MAX_ITEMS]]
+    if isinstance(value, str):
+        return _bound(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return _bound(str(value))
+
+
 def _event_dict(event: Event) -> dict[str, object]:
     image = _image_name(event.image)
     command_name = _command_name(event.command_line)
@@ -244,6 +262,7 @@ def _coverage(query: Query, params: dict[str, object]) -> tuple[dict[str, object
             ],
             "reasons": [_bound(reason) for reason in reasons[:MAX_ITEMS]],
             "config_hash": source.config_hash,
+            "source_metadata": _safe_metadata(source.source_metadata),
             "events_of_interest": [_event_dict(event) for event in events[:MAX_ITEMS]],
         })
     notes = [_bound(note) for note in report.category_notes[:MAX_ITEMS]]

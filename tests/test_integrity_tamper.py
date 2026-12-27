@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from ichnos.cli import main
-from ichnos.collectors.sysmon import read_sysmon_config_identity
+from ichnos.collectors.sysmon import read_sysmon_config_identity, read_sysmon_config_summary
 from ichnos.config import Settings
 from ichnos.coverage import coverage_for_window
 from ichnos.findings.engine import run_investigation
@@ -257,6 +257,40 @@ def test_sysmon_config_identity_collection_runs_and_config_drift_coverage(tmp_pa
     out = capsys.readouterr().out
     assert f"config_hash={'2' * 64}" in out
     assert "Integrity: verified" in out
+
+
+def test_sysmon_rule_summary_separates_identity_mapping_and_observation() -> None:
+    config_hash = "B" * 64
+    summary = read_sysmon_config_summary(
+        runner=lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=(
+                f"SHA256={config_hash}\n"
+                "- ProcessCreate onmatch: include\n"
+                "- RegistryEvent onmatch: exclude\n"
+                "- FutureGroup onmatch: include\n"
+            ),
+            stderr="",
+        )
+    )
+    assert summary is not None
+    assert summary["config_hash"] == config_hash
+    assert summary["config_identity_kind"] == "reported_config_sha256"
+    rule_coverage = summary["rule_coverage"]
+    assert isinstance(rule_coverage, dict)
+    assert rule_coverage["known_event_ids"] == [1, 12, 13, 14]
+    assert rule_coverage["unknown_rule_groups"] == ["FutureGroup"]
+    assert rule_coverage["groups"]["RegistryEvent"]["onmatch"] == "exclude"
+
+    hash_only = read_sysmon_config_summary(
+        runner=lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=f"SHA256={config_hash}\n",
+            stderr="",
+        )
+    )
+    assert hash_only is not None
+    assert hash_only["rule_coverage"]["known_event_ids"] == []
 
 
 def test_collection_run_tamper_and_tampered_report_fail_closed(tmp_path, capsys) -> None:

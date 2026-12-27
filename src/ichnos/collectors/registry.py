@@ -15,6 +15,9 @@ from ichnos.ingest import (
     ingest_sysmon,
     ingest_wfp,
     ingest_winlog,
+    ingest_powershell,
+    ingest_windows_security,
+    ingest_windows_system,
 )
 from ichnos.store.sqlite_store import SQLiteStore
 
@@ -73,6 +76,27 @@ COLLECTORS: dict[str, CollectorSpec] = {
         requires_admin=True,
         privacy_note="Queries only Security 1102 and System 104 log-clear records.",
         ingest=_configured_ingest(ingest_winlog),
+    ),
+    "powershell": CollectorSpec(
+        name="powershell",
+        description="PowerShell Operational Script Block Logging (4104)",
+        requires_admin=False,
+        privacy_note="Reads bounded PowerShell 4104 script text locally; Script Block Logging policy may be off.",
+        ingest=_configured_ingest(ingest_powershell),
+    ),
+    "windows_security": CollectorSpec(
+        name="windows_security",
+        description="Selected Security authentication, process, service, task, and account records",
+        requires_admin=True,
+        privacy_note="Reads selected Security events; audit-policy coverage is recorded and never changed.",
+        ingest=_configured_ingest(ingest_windows_security),
+    ),
+    "windows_system": CollectorSpec(
+        name="windows_system",
+        description="System service-install records (7045)",
+        requires_admin=True,
+        privacy_note="Reads selected System 7045 service-install records without changing audit policy.",
+        ingest=_configured_ingest(ingest_windows_system),
     ),
     "download_tags": CollectorSpec(
         name="download_tags",

@@ -42,6 +42,33 @@ def _report(
     with SQLiteStore(":memory:") as store:
         store.add_many(events)
         for source, interval_start, interval_end, status in runs or []:
+            metadata = {}
+            if source in {"sysmon", "defender", "windows_eventlog", "powershell_operational", "windows_security", "windows_system"}:
+                retention = {"channel": source, "status": "known", "oldest_timestamp": "2026-10-19T00:00:00Z"}
+                metadata["retention"] = [retention, dict(retention)] if source == "windows_eventlog" else retention
+            if source == "sysmon":
+                metadata["sysmon_config"] = {"rule_coverage": {"groups": {"ProcessCreate": {}}, "known_event_ids": [1], "unknown_rule_groups": []}}
+            if source == "windows_security":
+                metadata["audit_policy"] = {
+                    "Logon": {"success_enabled": True, "failure_enabled": True},
+                    "Process Creation": {"success_enabled": True},
+                    "System Extension": {"success_enabled": True},
+                    "Other Object Access Events": {"success_enabled": True},
+                    "User Account Management": {"success_enabled": True},
+                    "Security Group Management": {"success_enabled": True},
+                }
+                metadata["event_policy"] = {
+                    str(event_id): policy
+                    for event_id, policy in (
+                        (4624, "Logon"), (4625, "Logon"), (4688, "Process Creation"),
+                        (4697, "System Extension"), (4698, "Other Object Access Events"),
+                        (4720, "User Account Management"), (4732, "Security Group Management"),
+                    )
+                }
+                metadata["command_line_audit_policy"] = {"enabled": True}
+            if source == "powershell_operational":
+                metadata["script_block_audit_policy"] = {"enabled": True}
+                metadata["coverage_note"] = "test fixture policy state"
             store.record_collection_run(
                 source=source,
                 collected_at=interval_start or BASE,
@@ -56,6 +83,7 @@ def _report(
                 duplicates=0,
                 errors=["collector failed"] if status == "failed" else [],
                 status=status,
+                source_metadata=metadata,
             )
         return coverage_for_window(Query(store), start, end or start + timedelta(minutes=1), margin)
 
@@ -135,7 +163,7 @@ def test_coverage_marks_restart_queue_drop_and_sysmon_clear_partial() -> None:
     assert any("cleared" in reason and "2026-10-20T12:00:30" in reason for reason in cleared.reasons)
 
 
-def test_unrelated_clear_does_not_affect_sysmon_and_bracketed_source_is_covered() -> None:
+def test_unrelated_clear_does_not_affect_sysmon_but_rule_filters_stay_partial() -> None:
     unrelated = _event(
         "clear-app", "windows_eventlog", "log_cleared", BASE,
         {"cleared_channel": "Application"},
@@ -144,7 +172,7 @@ def test_unrelated_clear_does_not_affect_sysmon_and_bracketed_source_is_covered(
         _sysmon_brackets() + [unrelated],
         runs=[("sysmon", BASE - timedelta(hours=1), BASE + timedelta(hours=1), "success")],
     )
-    assert _source(report, "sysmon").status == "covered"
+    assert _source(report, "sysmon").status == "partial"
 
 
 def test_caveats_include_only_noncovered_sources_and_always_include_category_notes() -> None:
@@ -170,7 +198,7 @@ def test_caveats_include_only_noncovered_sources_and_always_include_category_not
     assert all(note in caveats for note in report.category_notes)
 
 
-def test_coverage_is_covered_when_no_edge_or_recorder_gap_exists() -> None:
+def test_sysmon_rule_summary_does_not_claim_fully_covered() -> None:
     events = [
         _event("old", "sysmon", "process_create", BASE - timedelta(hours=1)),
         _event("new", "sysmon", "process_create", BASE + timedelta(hours=1)),
@@ -179,7 +207,8 @@ def test_coverage_is_covered_when_no_edge_or_recorder_gap_exists() -> None:
         events,
         runs=[("sysmon", BASE - timedelta(hours=1), BASE + timedelta(hours=1), "success")],
     )
-    assert _source(report, "sysmon").status == "covered"
+    assert _source(report, "sysmon").status == "partial"
+    assert any("rule filters remain conditional" in reason for reason in _source(report, "sysmon").reasons)
     assert _source(report, "sysmon").events_in_window == 0
     assert _source(report, "sysmon").successful_runs == 1
 
@@ -258,4 +287,42 @@ def test_zone_identifier_coverage_uses_latest_observed_scan_time() -> None:
         fresh,
         runs=[("zone_identifier", before, after, "success")],
     ), "zone_identifier").status == "covered"
+
+
+def test_retention_bounds_and_event_limits_prevent_false_covered_status() -> None:
+    events = [
+        _event("old", "sysmon", "process_create", BASE - timedelta(hours=1)),
+        _event("new", "sysmon", "process_create", BASE + timedelta(hours=1)),
+    ]
+    with SQLiteStore(":memory:") as store:
+        store.add_many(events)
+        store.record_collection_run(
+            source="sysmon",
+            collected_at=BASE,
+            started_at=BASE,
+            completed_at=BASE + timedelta(seconds=1),
+            oldest_available=BASE - timedelta(hours=1),
+            newest_available=BASE + timedelta(hours=1),
+            recording_start=BASE - timedelta(hours=1),
+            recording_end=BASE + timedelta(hours=1),
+            config_hash="a" * 64,
+            inserted=2,
+            duplicates=0,
+            source_metadata={
+                "retention": {
+                    "status": "known",
+                    "oldest_record_id": 12,
+                    "oldest_timestamp": (BASE + timedelta(seconds=30)).isoformat(),
+                },
+                "limit_reached": True,
+                "sysmon_config": {"rule_coverage": {"groups": {}, "known_event_ids": [], "unknown_rule_groups": []}},
+            },
+        )
+        report = coverage_for_window(Query(store), BASE, BASE + timedelta(minutes=1))
+        metadata = Query(store).latest_source_metadata("sysmon")
+    result = _source(report, "sysmon")
+    assert result.status == "partial"
+    assert any("oldest retained event-log record" in reason for reason in result.reasons)
+    assert any("event limit" in reason for reason in result.reasons)
+    assert metadata["limit_reached"] is True
 

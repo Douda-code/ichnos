@@ -82,6 +82,7 @@ def baseline_events() -> list[Event]:
     for source in (
         "sysmon", "defender", "windows_eventlog", "zone_identifier",
         "windows_wfp", "windows_services", "scheduled_tasks", "targeted_analysis",
+        "powershell_operational", "windows_security", "windows_system",
     ):
         values.append(event(f"{source}-old", source, "baseline", -86400))
         values.append(event(f"{source}-new", source, "baseline", 86400))
@@ -94,7 +95,34 @@ def fixture_query(events: list[Event] | None = None):
     for source in (
         "sysmon", "defender", "windows_eventlog", "zone_identifier",
         "windows_wfp", "windows_services", "scheduled_tasks", "targeted_analysis",
+        "powershell_operational", "windows_security", "windows_system",
     ):
+        metadata: dict[str, object] = {}
+        if source in {"sysmon", "defender", "windows_eventlog", "powershell_operational", "windows_security", "windows_system"}:
+            retention = {"status": "known", "oldest_timestamp": (BASE - timedelta(days=2)).isoformat()}
+            metadata["retention"] = [retention, dict(retention)] if source == "windows_eventlog" else retention
+        if source == "sysmon":
+            metadata["sysmon_config"] = {"rule_coverage": {"groups": {"ProcessCreate": {}}, "known_event_ids": [1], "unknown_rule_groups": []}}
+        if source == "windows_security":
+            metadata["audit_policy"] = {
+                "Logon": {"success_enabled": True, "failure_enabled": True},
+                "Process Creation": {"success_enabled": True},
+                "System Extension": {"success_enabled": True},
+                "Other Object Access Events": {"success_enabled": True},
+                "User Account Management": {"success_enabled": True},
+                "Security Group Management": {"success_enabled": True},
+            }
+            metadata["event_policy"] = {
+                str(event_id): policy
+                for event_id, policy in (
+                    (4624, "Logon"), (4625, "Logon"), (4688, "Process Creation"),
+                    (4697, "System Extension"), (4698, "Other Object Access Events"),
+                    (4720, "User Account Management"), (4732, "Security Group Management"),
+                )
+            }
+            metadata["command_line_audit_policy"] = {"enabled": True}
+        if source == "powershell_operational":
+            metadata["script_block_audit_policy"] = {"enabled": True}
         store.record_collection_run(
             source=source,
             collected_at=BASE,
@@ -105,6 +133,7 @@ def fixture_query(events: list[Event] | None = None):
             config_hash=None,
             inserted=0,
             duplicates=0,
+            source_metadata=metadata,
         )
     return store, Query(store)
 
@@ -139,7 +168,8 @@ def test_each_rule_returns_a_check_record_when_empty() -> None:
         store.close()
     assert {check.rule_id for check in result.checks} == {rule.__name__ for rule in RULES}
     assert all(check.found == 0 for check in result.checks)
-    assert all(check.coverage_status == "covered" for check in result.checks)
+    assert all(check.coverage_status != "unknown" for check in result.checks)
+    assert any(check.coverage_status == "partial" for check in result.checks)
 
 
 def test_av_detection_rule_finds_sibling_events_and_non_detection_is_empty() -> None:
@@ -280,6 +310,25 @@ def test_service_and_task_findings_require_their_collectors_not_sysmon() -> None
     finding = result.findings[0]
     assert finding.required_sources == ("windows_services", "scheduled_tasks")
     assert finding.coverage_status == "covered"
+
+
+def test_security_service_install_uses_security_source_coverage() -> None:
+    service = event(
+        "security-service-install",
+        "windows_security",
+        "security_service_install",
+        0,
+        details={"servicename": "NewService", "servicefilename": "C:\\Temp\\svc.exe"},
+    )
+    store, query = fixture_query([service])
+    try:
+        coverage = coverage_for_window(query, BASE - timedelta(minutes=1), BASE + timedelta(minutes=1))
+        result = RULES[8](query, window_anchor(), coverage)
+    finally:
+        store.close()
+    assert result.findings
+    assert result.findings[0].evidence == ("security-service-install",)
+    assert result.findings[0].required_sources == ("windows_security",)
 
 
 def test_recorder_gap_rule_finds_restart_and_drop_report() -> None:

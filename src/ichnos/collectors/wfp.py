@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from ichnos.collectors.defender import _parse_defender_system_time
 from ichnos.collectors.sysmon import _require, _split_event_xml
-from ichnos.sanitize import clean_text, normalize_image
+from ichnos.sanitize import bound_raw_evidence, clean_text, normalize_image
 from ichnos.schema.event import Event
 
 _NS = "http://schemas.microsoft.com/win/2004/08/events/event"
@@ -368,6 +368,9 @@ def parse_wfp_xml(xml: str) -> Event | None:
             details[dst_key] = clean_text(value, max_len=200)
 
     unique_time = re.sub(r"[^A-Za-z0-9]", "", system_time)
+    raw, raw_truncated = bound_raw_evidence(xml)
+    if raw_truncated:
+        details["raw_xml_truncated"] = "true"
     return Event(
         event_id=f"wfp:{computer}:{event_channel}:{record_id}:{unique_time}",
         timestamp=timestamp,
@@ -379,7 +382,7 @@ def parse_wfp_xml(xml: str) -> Event | None:
         image=image,
         details=details,
         # Raw XML may contain paths, SIDs, and endpoints; never send it to an LLM or external service.
-        raw=xml,
+        raw=raw,
     )
 
 
@@ -453,7 +456,7 @@ def read_wfp_events(
         try:
             parsed = parse_wfp_xml(chunk)
         except ValueError as exc:
-            malformed.append(str(exc))
+            malformed.append(clean_text(str(exc), 200))
             continue
         if parsed is None:
             unsupported += 1

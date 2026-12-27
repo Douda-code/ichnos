@@ -65,6 +65,12 @@ class Query:
         """Return the most recently recorded configuration hash for one source."""
         return self._store.latest_config_hash(source)
 
+    def latest_source_metadata(self, source: str) -> dict[str, object]:
+        """Return the latest integrity-checked collection metadata for a source."""
+        runs = self.collection_runs(source, limit=1)
+        metadata = runs[0].get("source_metadata") if runs else None
+        return metadata if isinstance(metadata, dict) else {}
+
     def verify_integrity(self) -> IntegrityReport:
         """Verify event and audit hash chains without modifying the database."""
         return self._store.verify_integrity()

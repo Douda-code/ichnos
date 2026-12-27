@@ -364,7 +364,81 @@ def test_unsupported_event_id_returns_none() -> None:
             _data("ProcessGuid", "{p}"),
         ]
     )
-    assert parse_sysmon_xml(_wrap(8, 1, body)) is None
+    assert parse_sysmon_xml(_wrap(99, 1, body)) is None
+
+
+def test_event8_remote_thread_mapping() -> None:
+    body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 20:42:04.921"),
+            _data("SourceProcessGuid", "{source}"),
+            _data("SourceProcessId", "4242"),
+            _data("SourceImage", r"C:\Tools\source.exe"),
+            _data("SourceUser", r"CORP\alice"),
+            _data("TargetProcessGuid", "{target}"),
+            _data("TargetProcessId", "5252"),
+            _data("TargetImage", r"C:\Windows\System32\target.exe"),
+            _data("NewThreadId", "6262"),
+            _data("StartAddress", "0x1234"),
+            _data("StartModule", "target.dll"),
+        ]
+    )
+    ev = parse_sysmon_xml(_wrap(8, 8001, body))
+    assert ev is not None
+    assert ev.category == "remote_thread"
+    assert ev.source_event_id == 8
+    assert ev.process_guid == "{source}"
+    assert ev.pid == 4242
+    assert ev.image == r"C:\Tools\source.exe"
+    assert ev.user == r"CORP\alice"
+    assert ev.details["TargetProcessGuid"] == "{target}"
+    assert ev.details["TargetProcessId"] == "5252"
+    assert ev.details["TargetImage"] == r"C:\Windows\System32\target.exe"
+    assert ev.details["NewThreadId"] == "6262"
+    assert ev.details["StartAddress"] == "0x1234"
+    assert ev.details["StartModule"] == "target.dll"
+
+
+def test_event2_file_time_change_and_event14_registry_rename() -> None:
+    file_time = _wrap(
+        2,
+        2002,
+        "\n".join(
+            [
+                _data("UtcTime", "2026-10-22 20:42:04.921"),
+                _data("ProcessGuid", "{p}"),
+                _data("ProcessId", "4242"),
+                _data("Image", r"C:\Tools\tool.exe"),
+                _data("TargetFilename", r"C:\Temp\sample.exe"),
+                _data("CreationUtcTime", "2026-10-22 20:40:00.000"),
+                _data("PreviousCreationUtcTime", "2026-10-20 10:00:00.000"),
+            ]
+        ),
+    )
+    rename = _wrap(
+        14,
+        2014,
+        "\n".join(
+            [
+                _data("UtcTime", "2026-10-22 20:42:04.921"),
+                _data("ProcessGuid", "{p}"),
+                _data("ProcessId", "4242"),
+                _data("Image", r"C:\Tools\tool.exe"),
+                _data("EventType", "RenameKey"),
+                _data("TargetObject", r"HKLM\Software\Old"),
+                _data("NewName", r"HKLM\Software\New"),
+            ]
+        ),
+    )
+    time_event = parse_sysmon_xml(file_time)
+    rename_event = parse_sysmon_xml(rename)
+    assert time_event is not None and time_event.category == "file_time_change"
+    assert time_event.details["TargetFilename"] == r"C:\Temp\sample.exe"
+    assert time_event.details["CreationUtcTime"] == "2026-10-22 20:40:00.000"
+    assert rename_event is not None and rename_event.category == "registry_rename"
+    assert rename_event.details["target_object"] == r"HKLM\Software\Old"
+    assert rename_event.details["new_name"] == r"HKLM\Software\New"
+    assert rename_event.details["event_type"] == "rename"
 
 
 def test_process_terminate_mapping_and_missing_guid() -> None:
@@ -434,7 +508,8 @@ def test_sensor_state_mapping_and_unknown_state() -> None:
     long_state = body.replace("Started", "x" * 60)
     long_event = parse_sysmon_xml(_wrap(4, 5005, long_state))
     assert long_event is not None
-    assert long_event.details["state"] == "x" * 50
+    assert long_event.details["state"] == ("x" * 47) + "..."
+    assert len(long_event.details["state"]) == 50
 
 
 @pytest.mark.parametrize(
@@ -601,13 +676,26 @@ def test_read_sysmon_events_read_result_and_subprocess_encoding() -> None:
         ]
     )
     good = _wrap(1, 1, ok_body)
-    unsupported = _wrap(8, 2, _data("UtcTime", "2026-10-22 20:42:04.921"))
-    stdout = good + unsupported + "<Event><broken"
+    remote_thread_body = "\n".join(
+        [
+            _data("UtcTime", "2026-10-22 20:42:04.921"),
+            _data("SourceProcessGuid", "{source}"),
+            _data("SourceProcessId", "4242"),
+            _data("SourceImage", r"C:\Tools\source.exe"),
+            _data("TargetImage", r"C:\Tools\target.exe"),
+        ]
+    )
+    remote_thread = _wrap(8, 2, remote_thread_body)
+    unsupported = _wrap(99, 3, _data("UtcTime", "2026-10-22 20:42:04.921"))
+    stdout = good + remote_thread + unsupported + "<Event><broken"
     with patch("ichnos.collectors.sysmon.subprocess.run") as run:
         run.return_value = MagicMock(returncode=0, stdout=stdout, stderr="")
         result = read_sysmon_events(3, encoding="utf-8")
-    assert len(result.events) == 1
+    assert len(result.events) == 2
     assert result.events[0].event_id == "sysmon:HOST1:1:20261022T2042049210000Z"
+    assert result.events[1].event_id == "sysmon:HOST1:2:20261022T2042049210000Z"
+    assert result.events[1].category == "remote_thread"
+    assert result.events[1].details["TargetImage"] == r"C:\Tools\target.exe"
     assert result.unsupported == 1
     assert len(result.malformed) == 1
     assert "malformed" in result.malformed[0].lower()

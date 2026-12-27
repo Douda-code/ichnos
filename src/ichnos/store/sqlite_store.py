@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS collection_runs (
     inserted INTEGER NOT NULL,
     duplicates INTEGER NOT NULL,
     errors_json TEXT NOT NULL,
+    source_metadata_json TEXT,
     prev_hash TEXT,
     entry_hash TEXT
 );
@@ -135,6 +136,7 @@ class SQLiteStore:
             ("status", "TEXT"),
             ("prev_hash", "TEXT"),
             ("entry_hash", "TEXT"),
+            ("source_metadata_json", "TEXT"),
         )
         for column, col_type in migrations:
             if column not in existing:
@@ -508,7 +510,7 @@ class SQLiteStore:
             """SELECT id, collected_at, started_at, completed_at, source,
                       oldest_available, newest_available, recording_start,
                       recording_end, status, config_hash, inserted, duplicates,
-                      errors_json, prev_hash, entry_hash
+                      errors_json, source_metadata_json, prev_hash, entry_hash
                FROM collection_runs ORDER BY id ASC"""
         ).fetchall()
         if not rows:
@@ -564,6 +566,7 @@ class SQLiteStore:
                     inserted=int(row["inserted"]),
                     duplicates=int(row["duplicates"]),
                     errors_json=str(row["errors_json"]),
+                    source_metadata_json=str(row["source_metadata_json"]) if row["source_metadata_json"] is not None else None,
                 ),
             )
             if str(entry_hash) != expected_hash:
@@ -700,6 +703,7 @@ class SQLiteStore:
         recording_start: datetime | None = None,
         recording_end: datetime | None = None,
         status: str | None = None,
+        source_metadata: dict[str, object] | None = None,
     ) -> None:
         """Append collection outcome and the source-specific interval read by the run."""
         _require_utc_window(collected_at)
@@ -742,6 +746,13 @@ class SQLiteStore:
             recording_start_text = _serialize_ts(recording_start) if recording_start else None
             recording_end_text = _serialize_ts(recording_end) if recording_end else None
             errors_json = json.dumps(normalized_errors)
+            source_metadata_json = (
+                json.dumps(source_metadata, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+                if source_metadata is not None
+                else None
+            )
+            if source_metadata_json is not None and len(source_metadata_json) > 32768:
+                raise ValueError("collection source metadata exceeds 32768 characters")
             entry_hash = compute_chain_hash(
                 prev_hash,
                 canonical_collection_run_payload(
@@ -758,14 +769,15 @@ class SQLiteStore:
                     inserted=int(inserted),
                     duplicates=int(duplicates),
                     errors_json=errors_json,
+                    source_metadata_json=source_metadata_json,
                 ),
             )
             self._conn.execute(
                 """INSERT INTO collection_runs
                    (collected_at, started_at, completed_at, source, oldest_available,
                     newest_available, recording_start, recording_end, status,
-                    config_hash, inserted, duplicates, errors_json, prev_hash, entry_hash)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    config_hash, inserted, duplicates, errors_json, source_metadata_json, prev_hash, entry_hash)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     collected_text,
                     started_text,
@@ -780,6 +792,7 @@ class SQLiteStore:
                     int(inserted),
                     int(duplicates),
                     errors_json,
+                    source_metadata_json,
                     prev_hash,
                     entry_hash,
                 ),
@@ -796,7 +809,7 @@ class SQLiteStore:
             rows = self._conn.execute(
                 """SELECT id, collected_at, started_at, completed_at, source,
                           oldest_available, newest_available, recording_start,
-                          recording_end, status, config_hash, inserted, duplicates, errors_json
+                          recording_end, status, config_hash, inserted, duplicates, errors_json, source_metadata_json
                    FROM collection_runs ORDER BY id DESC LIMIT ?""",
                 (bounded_limit,),
             ).fetchall()
@@ -804,7 +817,7 @@ class SQLiteStore:
             rows = self._conn.execute(
                 """SELECT id, collected_at, started_at, completed_at, source,
                           oldest_available, newest_available, recording_start,
-                          recording_end, status, config_hash, inserted, duplicates, errors_json
+                          recording_end, status, config_hash, inserted, duplicates, errors_json, source_metadata_json
                    FROM collection_runs WHERE source = ? ORDER BY id DESC LIMIT ?""",
                 (source, bounded_limit),
             ).fetchall()
@@ -829,6 +842,7 @@ class SQLiteStore:
                 "inserted": int(row["inserted"]),
                 "duplicates": int(row["duplicates"]),
                 "errors": errors,
+                "source_metadata": json.loads(row["source_metadata_json"]) if row["source_metadata_json"] else {},
             })
         return results
 

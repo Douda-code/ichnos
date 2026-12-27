@@ -8,7 +8,14 @@ from ichnos.collectors.defender import read_defender_events
 from ichnos.collectors.download_tags import read_download_tags
 from ichnos.collectors.scheduled_tasks import read_scheduled_task_events
 from ichnos.collectors.services import read_service_events
-from ichnos.collectors.sysmon import ReadResult, read_sysmon_config_identity, read_sysmon_events
+from ichnos.collectors.eventlog import read_oldest_channel_record
+from ichnos.collectors.sysmon import ReadResult, read_sysmon_config_summary, read_sysmon_events
+from ichnos.collectors.windows_telemetry import (
+    read_powershell_events,
+    read_security_events,
+    read_system_events,
+    source_metadata as windows_source_metadata,
+)
 from ichnos.collectors.wfp import read_wfp_events
 from ichnos.collectors.winlog import read_winlog_events
 from ichnos.config import Settings
@@ -23,6 +30,9 @@ _COLLECTOR_TO_EVENT_SOURCE = {
     "services": "windows_services",
     "scheduled_tasks": "scheduled_tasks",
     "filtering_platform": "windows_wfp",
+    "powershell": "powershell_operational",
+    "windows_security": "windows_security",
+    "windows_system": "windows_system",
 }
 
 
@@ -30,6 +40,14 @@ def _event_bounds(events: list[Event]) -> tuple[datetime | None, datetime | None
     if not events:
         return None, None
     return min(e.timestamp for e in events), max(e.timestamp for e in events)
+
+
+def _observed_ids(events: list[Event]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for event in events:
+        key = str(event.source_event_id)
+        counts[key] = counts.get(key, 0) + 1
+    return counts
 
 
 @dataclass(frozen=True)
@@ -46,6 +64,7 @@ class IngestReport:
     config_hash: str | None = None
     oldest_available: datetime | None = None
     newest_available: datetime | None = None
+    source_metadata: dict[str, object] = field(default_factory=dict)
 
 
 def ingest_sysmon(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
@@ -58,15 +77,23 @@ def ingest_sysmon(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
     result: ReadResult = read_sysmon_events(max_events=max_events)
     inserted, duplicates = store.add_new(result.events)
     oldest, newest = _event_bounds(result.events)
+    config_summary = read_sysmon_config_summary()
     return IngestReport(
         inserted=inserted,
         duplicates=duplicates,
         unsupported=result.unsupported,
         malformed_count=len(result.malformed),
         malformed_samples=result.malformed[:5],
-        config_hash=read_sysmon_config_identity(),
+        config_hash=str(config_summary["config_hash"]) if config_summary and config_summary.get("config_hash") else None,
         oldest_available=oldest,
         newest_available=newest,
+        source_metadata={
+            "retention": read_oldest_channel_record("Microsoft-Windows-Sysmon/Operational"),
+            "sysmon_config": config_summary or {"status": "unknown", "reason": "active config summary unavailable"},
+            "observed_event_ids": _observed_ids(result.events),
+            "event_count": len(result.events),
+            **result.metadata,
+        },
     )
 
 
@@ -83,6 +110,12 @@ def ingest_defender(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
         malformed_samples=result.malformed[:5],
         oldest_available=oldest,
         newest_available=newest,
+        source_metadata={
+            "retention": read_oldest_channel_record("Microsoft-Windows-Windows Defender/Operational"),
+            "observed_event_ids": _observed_ids(result.events),
+            "event_count": len(result.events),
+            **result.metadata,
+        },
     )
 
 
@@ -119,7 +152,54 @@ def ingest_winlog(store: SQLiteStore, max_events: int = 500) -> IngestReport:
         malformed_samples=result.malformed[:5],
         oldest_available=oldest,
         newest_available=newest,
+        source_metadata={
+            "retention": [
+                read_oldest_channel_record("Security"),
+                read_oldest_channel_record("System"),
+            ],
+            "observed_event_ids": _observed_ids(result.events),
+            "event_count": len(result.events),
+            **result.metadata,
+        },
+        errors=list(result.metadata.get("channel_errors", [])),
     )
+
+
+def _ingest_event_source(
+    store: SQLiteStore,
+    reader: Any,
+    source: str,
+    max_events: int,
+) -> IngestReport:
+    result: ReadResult = reader(max_events=max_events)
+    inserted, duplicates = store.add_new(result.events)
+    oldest, newest = _event_bounds(result.events)
+    return IngestReport(
+        inserted=inserted,
+        duplicates=duplicates,
+        unsupported=result.unsupported,
+        malformed_count=len(result.malformed),
+        malformed_samples=result.malformed[:5],
+        oldest_available=oldest,
+        newest_available=newest,
+        source_metadata={
+            **windows_source_metadata(source),
+            "observed_event_ids": _observed_ids(result.events),
+            **result.metadata,
+        },
+    )
+
+
+def ingest_powershell(store: SQLiteStore, max_events: int = 500) -> IngestReport:
+    return _ingest_event_source(store, read_powershell_events, "powershell_operational", max_events)
+
+
+def ingest_windows_security(store: SQLiteStore, max_events: int = 500) -> IngestReport:
+    return _ingest_event_source(store, read_security_events, "windows_security", max_events)
+
+
+def ingest_windows_system(store: SQLiteStore, max_events: int = 500) -> IngestReport:
+    return _ingest_event_source(store, read_system_events, "windows_system", max_events)
 
 
 def ingest_services(store: SQLiteStore, max_events: int = 1000) -> IngestReport:
@@ -219,6 +299,7 @@ def ingest_all(store: SQLiteStore, settings: Settings) -> dict[str, IngestReport
                 completed_at=completed_at,
                 recording_start=report.oldest_available,
                 recording_end=report.newest_available,
+                source_metadata=report.source_metadata,
             )
         except Exception as exc:
             err = str(exc) or type(exc).__name__

@@ -7,14 +7,25 @@ This document describes the supported Sysmon IDs as implemented in `src/ichnos/c
 | Sysmon ID | Category | Notes |
 | --- | --- | --- |
 | 1 | `process_create` | Process creation event. Parses `Hashes`, `CommandLine`, parent process metadata, and process fields. |
+| 2 | `file_time_change` | File creation-time change; common process fields and target/old/new creation-time details. |
 | 3 | `network_connect` | Network connection; stores common process fields and event-specific details. |
 | 4 | `sensor_state` | Sysmon service state (`State`, `Version`, `SchemaVersion`, `service_process_id`); no user process fields populated. |
 | 5 | `process_terminate` | Process termination (`ProcessGuid` required); stores optional `RuleName`. |
+| 8 | `remote_thread` | CreateRemoteThread; source process fields populate the top-level process fields, and target/thread fields are retained in `details`. |
+| 10 | `process_access` | ProcessAccess event. |
 | 11 | `file_create` | File creation; stores `TargetFilename` and process fields. |
 | 12 | `registry_change` | Registry change; records `EventType`, `TargetObject`, optional `RuleName`. No `Details` for this event ID. |
 | 13 | `registry_set` | Registry set value; records `EventType`, `TargetObject`, optional `RuleName`, and `Details` as `value_data` with truncation flag. |
+| 14 | `registry_rename` | Registry key/value rename; records `TargetObject`, `NewName`, and normalized `EventType=rename`. |
 | 15 | `file_stream` | File stream creation; handles ADS names, stream hash, zone transfer URL stripping, and `Hash` singular format. |
+| 16 | `config_change` | Sysmon configuration state change. |
+| 19 | `wmi_event` | WMI filter registration. |
+| 20 | `wmi_event` | WMI consumer registration. |
+| 21 | `wmi_event` | WMI consumer-to-filter binding. |
 | 22 | `dns_query` | DNS query; stores query name and results. |
+| 23 | `file_delete` | File deletion event. |
+| 25 | `process_tampering` | Process tampering event. |
+| 26 | `file_delete` | File deletion detected. |
 | 255 | `sensor_health` | Sysmon error report; stores `sysmon_error_id` and `description`. |
 
 ## Field mapping rules
@@ -34,6 +45,21 @@ This document describes the supported Sysmon IDs as implemented in `src/ichnos/c
 
 - Common process mapping as above.
 - All non-UTC, non-process fields are copied into `details` as plain strings.
+
+### Event 2 (`file_time_change`)
+
+- Common process fields map to the top-level process fields.
+- `TargetFilename`, `CreationUtcTime`, `PreviousCreationUtcTime`, and other non-process fields are retained in bounded `details`.
+
+### Event 14 (`registry_rename`)
+
+- Common process fields map to the top-level process fields.
+- `TargetObject` and `NewName` are required and mapped to bounded `target_object` and `new_name`; `event_type` is normalized to `rename`.
+
+### Event 8 (`remote_thread`)
+
+- `SourceProcessGuid`, `SourceProcessId`, `SourceImage`, and `SourceUser` map to the top-level process fields.
+- Other event fields, including target process and thread-start metadata, are copied to `details`; `TargetImage` is normalized when present.
 
 ### Event 11 (`file_create`)
 
@@ -85,14 +111,14 @@ This document describes the supported Sysmon IDs as implemented in `src/ichnos/c
 
 ## Not yet supported
 
-- IDs 2, 8, 10, 14, 16, 23, and other Sysmon event IDs not in the `parse_sysmon_xml` category map.
+- Other Sysmon event IDs not in the `parse_sysmon_xml` category map. Parser support does not imply that active Sysmon configuration records an event type.
 
 ## Current parser and identity notes
 
-- VERIFIED (code: `src/ichnos/collectors/sysmon.py`): the complete current category map is 1 `process_create`, 3 `network_connect`, 4 `sensor_state`, 5 `process_terminate`, 11 `file_create`, 12 `registry_change`, 13 `registry_set`, 15 `file_stream`, 22 `dns_query`, and 255 `sensor_health`.
+- VERIFIED (code: `src/ichnos/collectors/sysmon.py`): the complete current category map is 1 `process_create`, 2 `file_time_change`, 3 `network_connect`, 4 `sensor_state`, 5 `process_terminate`, 8 `remote_thread`, 10 `process_access`, 11 `file_create`, 12 `registry_change`, 13 `registry_set`, 14 `registry_rename`, 15 `file_stream`, 16 `config_change`, 19–21 `wmi_event`, 22 `dns_query`, 23/26 `file_delete`, 25 `process_tampering`, and 255 `sensor_health`.
 - VERIFIED (code: `src/ichnos/sanitize.py`, `src/ichnos/collectors/sysmon.py`): `<unknown process>` in `Image` or `ParentImage` is normalized to `None`.
 - VERIFIED (code: `src/ichnos/collectors/sysmon.py`): `event_id` has the form `sysmon:<Computer>:<EventRecordID>:<sanitised SystemTime>`. The collector removes all non-alphanumeric characters from the raw `TimeCreated/@SystemTime` value. The same raw event yields the same ID; a repeated record number with a different log time yields a different ID.
 - VERIFIED (code: `src/ichnos/collectors/sysmon.py`): parser `Event.timestamp` normally uses event-data `UtcTime`. When parsed log `SystemTime` differs by more than 30 seconds, it uses log time instead. `details["logged_at_utc"]` is the parsed log timestamp; on a large skew, `details["sysmon_utc_time"]` retains original event-data time, `details["clock_skew_seconds"]` contains rounded skew text, and `details["timestamp_source"]` is `log_time`. Otherwise `timestamp_source` is `sysmon_utc_time`.
 - VERIFIED (code: `src/ichnos/collectors/sysmon.py`): event 1 may add `MD5` and `IMPHASH`; event 15 may add `target_file`, `stream_name`, `stream_sha256`, `zone_id`, `referrer_url`, `host_url`, and `host_url_query_stripped`; events 12/13 use `event_type`, `target_object`, and optional `rule_name`; event 13 uses `value_data` and `value_data_truncated`; event 255 uses `sysmon_error_id` and `description`. These keys are conditional on source fields being present.
-- VERIFIED (data): IDs 2, 4, 5, 8, 10, 14, 16, and 23 were seen in the lab but are “seen, not parsed” by this collector. The parser also treats other IDs outside its map as unsupported.
+- VERIFIED (code/tests): IDs 2 and 14 are now parsed with fixture-backed mappings. Other IDs outside the category map remain unsupported and are counted.
 - UNVERIFIED: existing entries in this file marked as supported remain the parser's supported list; verify configuration-specific fields against representative records when the Sysmon schema or config changes.
