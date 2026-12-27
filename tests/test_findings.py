@@ -194,6 +194,40 @@ def test_av_detection_rule_finds_sibling_events_and_non_detection_is_empty() -> 
     assert empty.checks[0].found == 0
 
 
+def test_av_detection_groups_repeated_detection_action_pairs() -> None:
+    first = detection_event("detection-a")
+    repeated = event(
+        "detection-b",
+        "defender",
+        "defender_detection",
+        1,
+        source_event_id=1116,
+        details={
+            "detection_id": "incident-1",
+            "threat_name": "Lab sample",
+            "file_path": r"C:\Users\test\Downloads\sample.exe",
+        },
+    )
+    action = event(
+        "action",
+        "defender",
+        "defender_action",
+        2,
+        source_event_id=1117,
+        details={"detection_id": "incident-1", "action": "Quarantined"},
+    )
+    store, query = fixture_query([first, repeated, action])
+    try:
+        coverage = coverage_for_window(query, BASE - timedelta(days=1), BASE + timedelta(days=1))
+        result = RULES[0](query, window_anchor(), coverage)
+    finally:
+        store.close()
+    assert len(result.findings) == 1
+    assert set(result.findings[0].evidence) == {"detection-a", "detection-b", "action"}
+    assert "recorded action: Quarantined" in result.findings[0].claim
+    assert "quarantine action" in result.findings[0].needed_followup
+
+
 def test_download_source_rule_matches_detection_url_and_download_tag_filename() -> None:
     detection = detection_event(details_source_url="https://origin.example/a?token=secret")
     tag = event("tag", "zone_identifier", "download_tag", 2,
@@ -207,8 +241,21 @@ def test_download_source_rule_matches_detection_url_and_download_tag_filename() 
     assert len(finding_result.findings) == 1
     assert "origin.example" in finding_result.findings[0].claim
     assert "host.example" in finding_result.findings[0].claim
+    assert "weak download-source context" in finding_result.findings[0].claim.casefold()
+    assert "not confirmed provenance" in finding_result.findings[0].claim
     assert "token" not in finding_result.findings[0].claim
     assert finding_result.check.found == 1
+
+
+def test_about_internet_is_not_treated_as_a_download_source() -> None:
+    detection = detection_event(details_source_url="about:internet")
+    store, query = fixture_query([detection])
+    try:
+        coverage = coverage_for_window(query, BASE - timedelta(days=1), BASE + timedelta(days=1))
+        result = RULES[1](query, detection_anchor(detection), coverage)
+    finally:
+        store.close()
+    assert result.findings == ()
 
 
 def test_threat_setting_rule_finds_matching_threat_id_only() -> None:

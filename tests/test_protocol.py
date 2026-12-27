@@ -414,6 +414,7 @@ def test_protocol_cli_lists_help_and_runs_with_internal_collection(tmp_path: Pat
     assert help_exit.value.code == 0
     help_text = capsys.readouterr().out
     assert "--hours" in help_text
+    assert "--json" in help_text
     assert "Collection is included" in help_text
     assert "--days" not in help_text
     assert "regular" not in help_text
@@ -427,8 +428,19 @@ def test_protocol_cli_lists_help_and_runs_with_internal_collection(tmp_path: Pat
 
     monkeypatch.setattr(protocol, "ingest_all", collect)
     assert main(["run", "--db", str(database), "--config", str(config)]) == 0
+    output = capsys.readouterr().out
+    assert output.startswith("Ichnos run summary\n")
+    assert "Classification:" in output and "Partial:" in output
+    assert "Integrity: verified" in output
+    assert "Window (UTC):" in output
+    assert "Coverage:" in output
+    assert "Caveat:" in output and "Next:" in output
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(output)
+
+    assert main(["run", "--json", "--db", str(database), "--config", str(config)]) == 0
     output = json.loads(capsys.readouterr().out)
-    assert len(collection_calls) == 1
+    assert len(collection_calls) == 2
     assert output["hours"] == 1
     assert datetime.fromisoformat(output["window_end"]) - datetime.fromisoformat(output["window_start"]) == timedelta(hours=1)
     assert output["protocol"] == "regular"
@@ -444,4 +456,61 @@ def test_protocol_cli_lists_help_and_runs_with_internal_collection(tmp_path: Pat
         "run", "--hours", str(MAX_PROTOCOL_HOURS + 1),
         "--db", str(database), "--config", str(config),
     ]) == 1
+
+
+def test_concise_summary_ranks_and_groups_eicar_evidence() -> None:
+    from types import SimpleNamespace
+
+    from ichnos.cli import _render_protocol_summary
+    from ichnos.findings.models import Finding
+
+    av = Finding(
+        rule_id="av_detection",
+        claim="Defender detected Tool:Win32/EICAR_Test_File; recorded action: Quarantined",
+        evidence=("detect-1", "action-1"),
+        strength="strong",
+        benign_alternatives=(),
+        required_sources=("defender",),
+        coverage_status="partial",
+        needed_followup="Verify Defender's recorded quarantine action and the file hash.",
+    )
+    repeated_av = Finding(**{
+        **av.__dict__,
+        "evidence": ("detect-2", "action-2"),
+    })
+    download = Finding(
+        rule_id="download_source",
+        claim="Weak download-source context for eicar.com (not confirmed provenance): https://secure.eicar.org/eicar.com.",
+        evidence=("detect-1", "download-1"),
+        strength="weak",
+        benign_alternatives=(),
+        required_sources=("defender", "zone_identifier"),
+        coverage_status="unknown",
+        needed_followup="Compare with the browser's own download history.",
+    )
+    result = SimpleNamespace(
+        findings=(download, av, repeated_av),
+        classification="findings_require_review",
+        partial=True,
+        integrity_ok=True,
+        window_start=NOW - timedelta(hours=1),
+        window_end=NOW,
+        source_coverage=(
+            {"source": "defender", "status": "partial", "enabled": True, "reasons": ()},
+            {"source": "sysmon", "status": "unknown", "enabled": True, "reasons": ("Latest protocol collection failed: access denied",)},
+            {"source": "windows_security", "status": "unknown", "enabled": True, "reasons": ()},
+        ),
+    )
+
+    rendered = _render_protocol_summary(result)
+
+    assert rendered.index("Defender detected") < rendered.index("Supporting context")
+    assert "repeated x2" in rendered
+    assert "4 record(s)" in rendered
+    assert "weak/ambiguous provenance" in rendered
+    assert "Defender partial" in rendered
+    assert "Sysmon unknown (access denied)" in rendered
+    assert "Security unknown" in rendered
+    assert "Caveat:" in rendered and "Next:" in rendered
+    assert not rendered.lstrip().startswith("{")
 

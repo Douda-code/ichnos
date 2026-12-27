@@ -13,7 +13,7 @@ from ichnos.config import Settings, load_settings
 from ichnos.coverage import coverage_for_window
 from ichnos.findings.facts import build_evidence_facts
 from ichnos.findings.engine import run_investigation
-from ichnos.findings.models import Anchor
+from ichnos.findings.models import Anchor, Finding
 from ichnos.findings.render import render_investigation
 from ichnos.ingest import IngestReport, ingest_all
 from ichnos.integrity import read_key_file
@@ -26,7 +26,7 @@ from ichnos.playbooks.detection import (
     run_detection_playbook,
     run_detection_playbooks,
 )
-from ichnos.protocol import MAX_PROTOCOL_HOURS, PROTOCOLS, run_regular_protocol
+from ichnos.protocol import MAX_PROTOCOL_HOURS, PROTOCOLS, ProtocolResult, run_regular_protocol
 from ichnos.query.api import Query
 from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
@@ -95,6 +95,11 @@ def _parser() -> argparse.ArgumentParser:
         type=_protocol_hours,
         default=PROTOCOLS["regular"].default_hours,
         help=f"UTC lookback window in hours (default: {PROTOCOLS['regular'].default_hours}; maximum: {MAX_PROTOCOL_HOURS})",
+    )
+    run.add_argument(
+        "--json",
+        action="store_true",
+        help="print the complete versioned JSON result instead of the concise summary",
     )
 
     protocol = commands.add_parser(
@@ -334,7 +339,171 @@ def _run_protocol_list() -> int:
     return 0
 
 
-def _run_protocol(settings: Settings, hours: int) -> int:
+def _finding_display_groups(findings: Sequence[Finding]) -> list[tuple[Finding, int, tuple[str, ...]]]:
+    groups: dict[tuple[str, str, str, str, str], tuple[Finding, int, list[str]]] = {}
+    for finding in findings:
+        key = (
+            finding.rule_id,
+            finding.claim,
+            finding.strength,
+            finding.coverage_status,
+            finding.needed_followup,
+        )
+        group = groups.get(key)
+        if group is None:
+            group = (finding, 0, [])
+            groups[key] = group
+        group[2].extend(finding.evidence)
+        groups[key] = (group[0], group[1] + 1, group[2])
+    result = [
+        (
+            group[0],
+            group[1],
+            tuple(dict.fromkeys(group[2])),
+        )
+        for group in groups.values()
+    ]
+    result.sort(key=lambda item: _finding_sort_key(item[0]))
+    return result
+
+
+def _finding_sort_key(finding: Finding) -> tuple[int, int, int, str]:
+    priority = {
+        "av_detection": 0,
+        "threat_setting_changed": 1,
+        "log_cleared": 2,
+        "persistence_writes": 3,
+        "system_changes": 4,
+        "recorder_gaps": 5,
+        "process_activity": 6,
+        "network_activity": 7,
+        "download_source": 8,
+        "browser_history_downloads": 9,
+        "targeted_analysis_results": 10,
+    }.get(finding.rule_id, 11)
+    return (
+        priority,
+        0 if finding.strength == "strong" else 1,
+        0 if finding.coverage_status == "covered" else 1,
+        finding.claim.casefold(),
+    )
+
+
+def _coverage_source_name(source: object) -> str:
+    return {
+        "defender": "Defender",
+        "sysmon": "Sysmon",
+        "windows_security": "Security",
+        "windows_eventlog": "Event logs",
+        "windows_system": "System logs",
+        "powershell_operational": "PowerShell",
+        "zone_identifier": "Download tags",
+        "windows_wfp": "Network",
+        "windows_services": "Services",
+        "scheduled_tasks": "Scheduled tasks",
+        "targeted_analysis": "File analysis",
+        "chromium_history": "Browser history",
+    }.get(str(source), _clean(str(source)))
+
+
+def _coverage_summary_line(source_coverage: Sequence[dict[str, object]]) -> str:
+    incomplete = [item for item in source_coverage if item.get("status") != "covered"]
+    if not incomplete:
+        return "Coverage: configured sources covered" if source_coverage else "Coverage: unavailable"
+    order = {
+        "defender": 0,
+        "sysmon": 1,
+        "windows_security": 2,
+        "windows_eventlog": 3,
+        "zone_identifier": 4,
+    }
+    incomplete.sort(key=lambda item: (not bool(item.get("enabled")), order.get(str(item.get("source")), 10)))
+    labels: list[str] = []
+    for item in incomplete[:5]:
+        status = _clean(str(item.get("status", "unknown")))
+        reasons = item.get("reasons", ())
+        reason_text = " ".join(str(reason) for reason in reasons) if isinstance(reasons, (tuple, list)) else ""
+        reason_suffix = " (access denied)" if "access denied" in reason_text.casefold() else ""
+        labels.append(f"{_coverage_source_name(item.get('source'))} {status}{reason_suffix}")
+    remaining = len(incomplete) - len(labels)
+    if remaining:
+        labels.append(f"+{remaining} other incomplete")
+    return "Coverage: " + "; ".join(labels)
+
+
+def _render_protocol_summary(result: ProtocolResult) -> str:
+    findings = result.findings
+    groups = _finding_display_groups(findings)
+    if findings:
+        summary = (
+            "Defender detection recorded; review the evidence."
+            if any(item.rule_id == "av_detection" for item in findings)
+            else f"{len(groups)} finding group(s) need review."
+        )
+    elif not result.integrity_ok:
+        summary = "Integrity could not be verified; stored evidence was not reviewed."
+    elif result.partial:
+        summary = "No findings recorded; source coverage is incomplete."
+    else:
+        summary = "No findings recorded in the available evidence."
+
+    classification = {
+        "findings_require_review": "Findings require review",
+        "insufficient_or_unknown_coverage": "Insufficient or unknown coverage",
+        "no_notable_findings": "No notable findings in available records",
+    }.get(result.classification, _clean(str(result.classification)))
+    integrity = "verified" if result.integrity_ok else "not verified"
+    lines = [
+        "Ichnos run summary",
+        f"Summary: {summary}",
+        f"Classification: {classification} | Partial: {'yes' if result.partial else 'no'}",
+        (
+            f"Integrity: {integrity} | Window (UTC): "
+            f"{result.window_start:%Y-%m-%d %H:%M} to {result.window_end:%Y-%m-%d %H:%M}"
+        ),
+    ]
+    if groups:
+        lines.append("Findings (ranked):")
+        for rank, (finding, count, evidence) in enumerate(groups, 1):
+            claim = _clean(finding.claim)
+            if finding.rule_id == "download_source":
+                claim = claim.replace("Weak download-source context", "Download-source context", 1)
+                claim = "Supporting context (weak/ambiguous provenance): " + claim
+            elif count > 1 and finding.rule_id == "av_detection":
+                claim += f" (repeated x{count})"
+            sources = ", ".join(_coverage_source_name(source) for source in finding.required_sources)
+            lines.append(f"{rank}. {claim}")
+            lines.append(
+                f"   Evidence/status: {len(evidence)} record(s); {sources or 'source'} "
+                f"{finding.coverage_status} | Strength: {finding.strength} | "
+                f"Next: {_clean(finding.needed_followup)}"
+            )
+    else:
+        lines.append("Findings: none recorded")
+    lines.append(_coverage_summary_line(result.source_coverage))
+    caveat = (
+        "Coverage is incomplete; missing events cannot be ruled out."
+        if result.partial
+        else "Results describe recorded evidence only; they do not establish device safety."
+    )
+    lines.append("Caveat: " + caveat)
+    critical = next(
+        (finding for finding in findings if finding.rule_id == "av_detection"),
+        None,
+    )
+    if critical is not None:
+        next_action = critical.needed_followup
+    elif groups:
+        next_action = groups[0][0].needed_followup
+    elif result.partial:
+        next_action = "Address incomplete source coverage before drawing conclusions."
+    else:
+        next_action = "Continue monitoring the available evidence sources."
+    lines.append("Next: " + _clean(next_action))
+    return "\n".join(lines)
+
+
+def _run_protocol(settings: Settings, hours: int, json_output: bool = False) -> int:
     db_path = _prepare_database(settings)
     with SQLiteStore(str(db_path)) as store:
         result = run_regular_protocol(
@@ -344,7 +513,10 @@ def _run_protocol(settings: Settings, hours: int) -> int:
             state_path=settings.data_dir / "protocol-state.json",
             database_identity=db_path.resolve(),
         )
-    print(json.dumps(result.to_dict(), ensure_ascii=True, indent=2))
+    if json_output:
+        print(json.dumps(result.to_dict(), ensure_ascii=True, indent=2))
+    else:
+        print(_render_protocol_summary(result))
     return 0 if result.integrity_ok else 1
 
 
@@ -691,7 +863,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "investigate":
             return _run_investigate(settings, args.days, args.timeline)
         if args.command == "run":
-            return _run_protocol(settings, args.hours)
+            return _run_protocol(settings, args.hours, args.json)
         if args.command == "protocol":
             if args.protocol_action == "list":
                 return _run_protocol_list()

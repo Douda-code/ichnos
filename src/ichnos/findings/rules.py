@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import PureWindowsPath
-from typing import Callable, TypeAlias
+from typing import Callable, Sequence, TypeAlias
 from urllib.parse import urlsplit
 
 from ichnos.coverage import CoverageReport
@@ -122,14 +122,7 @@ def av_detection(query: Query, anchor: Anchor, coverage: CoverageReport) -> Rule
     if anchor.kind == "detection" and anchor.event is not None:
         detections = list(query.detection_chain(anchor.event).detection_events)
         primary = anchor.event
-        action = next(
-            (
-                item.details.get("action")
-                for item in detections
-                if item.source_event_id in {1116, 1117} and item.details.get("action")
-            ),
-            "no action listed",
-        )
+        action = _recorded_defender_action(detections)
         cited = tuple(
             item.event_id
             for item in detections
@@ -138,6 +131,7 @@ def av_detection(query: Query, anchor: Anchor, coverage: CoverageReport) -> Rule
         findings.append(_av_finding(primary, action, cited, coverage))
     else:
         detections = query.events_in_window(anchor.start, anchor.end, category="defender_detection")
+        seen_pairs: set[tuple[str, ...]] = set()
         for event in detections:
             chain = query.detection_chain(event)
             cited = tuple(
@@ -145,26 +139,43 @@ def av_detection(query: Query, anchor: Anchor, coverage: CoverageReport) -> Rule
                 for item in chain.detection_events
                 if item.source_event_id in {1116, 1117}
             ) or (event.event_id,)
-            action = next(
-                (item.details.get("action") for item in chain.detection_events if item.source_event_id in {1116, 1117} and item.details.get("action")),
-                "no action listed",
-            )
+            pair_key = tuple(sorted(set(cited)))
+            if pair_key in seen_pairs:
+                continue
+            seen_pairs.add(pair_key)
+            action = _recorded_defender_action(chain.detection_events)
             findings.append(_av_finding(event, action, cited, coverage))
     return _result("av_detection", "Checked Defender detection and action records in the anchor window.", findings, coverage, required)
+
+
+def _recorded_defender_action(events: Sequence[Event]) -> str:
+    for event_id in (1117, 1116):
+        for event in events:
+            action = event.details.get("action")
+            if event.source_event_id == event_id and action:
+                return action
+    return "no action listed"
 
 
 def _av_finding(event: Event, action: str, evidence: tuple[str, ...], coverage: CoverageReport) -> Finding:
     status = _coverage_status(coverage, ("defender",))
     threat = event.details.get("threat_name") or event.details.get("detection_id") or "an unnamed item"
+    action_cf = action.casefold()
+    if "quarantin" in action_cf:
+        followup = "Verify Defender's recorded quarantine action and the file hash."
+    elif "allow" in action_cf:
+        followup = "Review Defender's recorded Allow action and verify the file hash before further action."
+    else:
+        followup = "Review Defender's recorded action and verify the file hash."
     return _finding(
         "av_detection",
-        f"Defender detected {threat} and recorded action {action}",
+        f"Defender detected {threat}; recorded action: {action}",
         evidence,
         "strong",
         ("Test files such as EICAR are flagged on purpose.",),
         ("defender",),
         status,
-        "Hash and review the quarantined file.",
+        followup,
     )
 
 
@@ -187,7 +198,9 @@ def download_source(query: Query, anchor: Anchor, coverage: CoverageReport) -> R
         urls: list[str] = []
         source_url = detection.details.get("source_url")
         if source_url:
-            urls.append(_strip_url(source_url))
+            url = _download_source_url(source_url)
+            if url:
+                urls.append(url)
             consulted.append("Defender source URL")
         evidence_ids = [detection.event_id]
         for tag in tags:
@@ -198,13 +211,16 @@ def download_source(query: Query, anchor: Anchor, coverage: CoverageReport) -> R
                 consulted.append("matching download-tag records")
                 for key in ("host_url", "referrer_url"):
                     if tag.details.get(key):
-                        urls.append(_strip_url(tag.details[key]))
+                        url = _download_source_url(tag.details[key])
+                        if url:
+                            urls.append(url)
         urls = list(dict.fromkeys(url for url in urls if url))
         if urls:
             findings.append(
                 _finding(
                     "download_source",
-                    f"Recorded source URLs for {file_name or 'the detected file'}: {', '.join(urls)}.",
+                    f"Weak download-source context for {file_name or 'the detected file'} "
+                    f"(not confirmed provenance): {', '.join(urls)}.",
                     tuple(dict.fromkeys(evidence_ids)),
                     "weak",
                     ("A referrer shows a site, not necessarily the page the user was on.",),
@@ -223,7 +239,7 @@ def download_source(query: Query, anchor: Anchor, coverage: CoverageReport) -> R
         name = PureWindowsPath(target).name if target else ""
         if target_name_cf and name.casefold() != target_name_cf:
             continue
-        if any(tag.details.get(key) for key in ("host_url", "referrer_url")):
+        if any(_download_source_url(tag.details.get(key) or "") for key in ("host_url", "referrer_url")):
             by_file.setdefault(name.casefold() or tag.event_id, []).append(tag)
 
     for group in by_file.values():
@@ -231,7 +247,9 @@ def download_source(query: Query, anchor: Anchor, coverage: CoverageReport) -> R
         for item in group:
             for key in ("host_url", "referrer_url"):
                 if item.details.get(key):
-                    urls.append(_strip_url(item.details[key]))
+                    url = _download_source_url(item.details[key])
+                    if url:
+                        urls.append(url)
         urls = list(dict.fromkeys(url for url in urls if url))
         if not urls:
             continue
@@ -241,7 +259,7 @@ def download_source(query: Query, anchor: Anchor, coverage: CoverageReport) -> R
         findings.append(
             _finding(
                 "download_source",
-                f"Recorded source URLs for {file_name}: {', '.join(urls)}.",
+                f"Weak download-source context for {file_name} (not confirmed provenance): {', '.join(urls)}.",
                 tuple(item.event_id for item in group),
                 "weak",
                 ("A download tag can come from any browser or tool and can be removed after download.",),
@@ -888,6 +906,12 @@ def targeted_analysis_results(query: Query, anchor: Anchor, coverage: CoverageRe
 def _strip_url(value: str) -> str:
     cleaned, _ = strip_url_secrets(value)
     return bound_text(cleaned)
+
+
+def _download_source_url(value: str) -> str:
+    if value.strip().casefold() == "about:internet":
+        return ""
+    return _strip_url(value)
 
 
 RULES: list[Rule] = [
