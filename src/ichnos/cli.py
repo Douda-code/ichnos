@@ -206,8 +206,10 @@ def _run_collect(settings: Settings) -> int:
             return 1
         results = ingest_all(store, settings)
         integrity = store.verify_integrity()
+    source_failed = False
     for source, result in results.items():
         if isinstance(result, str):
+            source_failed = True
             print(f"{_clean(source)}: error: {_clean(result)}")
             continue
         line = (
@@ -222,13 +224,14 @@ def _run_collect(settings: Settings) -> int:
         if result.config_hash:
             line += f" config_hash={_clean(result.config_hash)}"
         if result.errors:
+            source_failed = True
             line += f" errors={_clean('; '.join(result.errors))}"
         print(line)
     if not integrity.ok:
         print(f"error: evidence integrity failure: {integrity.summary}", file=sys.stderr)
         return 1
     succeeded = any(isinstance(result, IngestReport) and not result.errors for result in results.values())
-    return 1 if (results or settings.enabled_sources) and not succeeded else 0
+    return 1 if source_failed or ((results or settings.enabled_sources) and not succeeded) else 0
 
 
 def _run_report(settings: Settings, days: int) -> int:

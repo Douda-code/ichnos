@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
@@ -107,6 +109,52 @@ _LOCKS_GUARD = threading.Lock()
 _COLLECTION_LOCKS: dict[str, threading.RLock] = {}
 
 
+@contextmanager
+def _process_file_lock(path: Path, timeout: float = 30.0) -> Iterator[None]:
+    """Acquire an exclusive advisory lock shared by processes using this database."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock_file:
+        if lock_file.seek(0, 2) == 0:
+            lock_file.write(b"\0")
+            lock_file.flush()
+
+        deadline = time.monotonic() + timeout
+        locked = False
+        if os.name == "nt":
+            import msvcrt
+
+            while not locked:
+                lock_file.seek(0)
+                try:
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("timed out waiting for the collection lock")
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            return
+
+        import fcntl
+
+        while not locked:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("timed out waiting for the collection lock")
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 class SQLiteStore:
     def __init__(self, path: str = ":memory:") -> None:
         self.path = path
@@ -122,15 +170,20 @@ class SQLiteStore:
             if path != ":memory:"
             else f":memory:{id(self)}"
         )
+        self._process_collection_lock = (
+            Path(f"{lock_key}.collection.lock") if path != ":memory:" else None
+        )
         with _LOCKS_GUARD:
             self._collection_lock = _COLLECTION_LOCKS.setdefault(
                 lock_key, threading.RLock()
             )
         self._integrity_cache: tuple[tuple[int, int], IntegrityReport] | None = None
+        self._trusted_changes_since_integrity = 0
 
     @contextmanager
     def _write_transaction(self) -> Iterator[None]:
         self._conn.execute("BEGIN IMMEDIATE")
+        before_changes = int(self._conn.execute("SELECT total_changes()").fetchone()[0])
         try:
             yield
         except BaseException:
@@ -138,12 +191,19 @@ class SQLiteStore:
             raise
         else:
             self._conn.commit()
+            if self._integrity_cache is not None:
+                after_changes = int(self._conn.execute("SELECT total_changes()").fetchone()[0])
+                self._trusted_changes_since_integrity += after_changes - before_changes
 
     @contextmanager
     def collection_lock(self) -> Iterator[None]:
-        """Serialize collection runs sharing this database in this process."""
+        """Serialize collection runs sharing this database across threads and processes."""
         with self._collection_lock:
-            yield
+            if self._process_collection_lock is None:
+                yield
+            else:
+                with _process_file_lock(self._process_collection_lock):
+                    yield
 
     def _ensure_event_chain_columns(self) -> None:
         existing = {
@@ -439,15 +499,19 @@ class SQLiteStore:
 
     def verify_event_chain(self) -> ChainVerification:
         """Verify the hash chain across every stored event row."""
-        rows = self._conn.execute(
-            _SELECT_CHAIN + " ORDER BY (chain_seq IS NULL) ASC, chain_seq ASC, rowid ASC"
-        ).fetchall()
-        if not rows:
-            return ChainVerification(ok=True, checked=0, head_hash=None)
+        return self._verify_event_chain_from(0, GENESIS_HASH)
 
-        expected_seq = 1
-        expected_prev = GENESIS_HASH
-        head_hash: str | None = None
+    def _verify_event_chain_from(self, checked: int, previous_hash: str) -> ChainVerification:
+        """Verify event rows appended after a previously verified chain prefix."""
+        rows = self._conn.execute(
+            _SELECT_CHAIN
+            + " WHERE chain_seq > ? OR chain_seq IS NULL"
+            + " ORDER BY (chain_seq IS NULL) ASC, chain_seq ASC, rowid ASC",
+            (checked,),
+        ).fetchall()
+        expected_seq = checked + 1
+        expected_prev = previous_hash
+        head_hash: str | None = previous_hash if checked else None
         for row in rows:
             seq = row["chain_seq"]
             prev_hash = row["prev_hash"]
@@ -495,21 +559,23 @@ class SQLiteStore:
             expected_prev = expected_hash
             expected_seq += 1
 
-        return ChainVerification(ok=True, checked=len(rows), head_hash=head_hash)
+        return ChainVerification(ok=True, checked=expected_seq - 1, head_hash=head_hash)
 
     def verify_audit_chain(self) -> ChainVerification:
         """Verify the hash chain across every stored audit_log row."""
+        return self._verify_audit_chain_from(0, GENESIS_HASH)
+
+    def _verify_audit_chain_from(self, checked: int, previous_hash: str) -> ChainVerification:
+        """Verify audit rows appended after a previously verified chain prefix."""
         rows = self._conn.execute(
             """SELECT id, time, caller, tool, level, params_json, ok, error,
                       result_count, prev_hash, entry_hash
-               FROM audit_log ORDER BY id ASC"""
+               FROM audit_log WHERE id > ? ORDER BY id ASC""",
+            (checked,),
         ).fetchall()
-        if not rows:
-            return ChainVerification(ok=True, checked=0, head_hash=None)
-
-        expected_id = 1
-        expected_prev = GENESIS_HASH
-        head_hash: str | None = None
+        expected_id = checked + 1
+        expected_prev = previous_hash
+        head_hash: str | None = previous_hash if checked else None
         for row in rows:
             row_id = int(row["id"])
             prev_hash = row["prev_hash"]
@@ -567,23 +633,25 @@ class SQLiteStore:
             expected_prev = expected_hash
             expected_id += 1
 
-        return ChainVerification(ok=True, checked=len(rows), head_hash=head_hash)
+        return ChainVerification(ok=True, checked=expected_id - 1, head_hash=head_hash)
 
     def verify_collection_run_chain(self) -> ChainVerification:
         """Verify the append-only hash chain across collection-run metadata."""
+        return self._verify_collection_run_chain_from(0, GENESIS_HASH)
+
+    def _verify_collection_run_chain_from(self, checked: int, previous_hash: str) -> ChainVerification:
+        """Verify collection runs appended after a previously verified chain prefix."""
         rows = self._conn.execute(
             """SELECT id, collected_at, started_at, completed_at, source,
                       oldest_available, newest_available, recording_start,
                       recording_end, status, config_hash, inserted, duplicates,
                       errors_json, source_metadata_json, prev_hash, entry_hash
-               FROM collection_runs ORDER BY id ASC"""
+               FROM collection_runs WHERE id > ? ORDER BY id ASC""",
+            (checked,),
         ).fetchall()
-        if not rows:
-            return ChainVerification(ok=True, checked=0, head_hash=None)
-
-        expected_id = 1
-        expected_prev = GENESIS_HASH
-        head_hash: str | None = None
+        expected_id = checked + 1
+        expected_prev = previous_hash
+        head_hash: str | None = previous_hash if checked else None
         for row in rows:
             row_id = int(row["id"])
             prev_hash = row["prev_hash"]
@@ -647,7 +715,7 @@ class SQLiteStore:
             expected_prev = expected_hash
             expected_id += 1
 
-        return ChainVerification(ok=True, checked=len(rows), head_hash=head_hash)
+        return ChainVerification(ok=True, checked=expected_id - 1, head_hash=head_hash)
 
     def verify_integrity(self) -> IntegrityReport:
         """Verify event, audit, and collection-run hash chains."""
@@ -657,9 +725,24 @@ class SQLiteStore:
         )
         if self._integrity_cache is not None and self._integrity_cache[0] == cache_key:
             return self._integrity_cache[1]
-        events = self.verify_event_chain()
-        audit = self.verify_audit_chain()
-        collection_runs = self.verify_collection_run_chain()
+        can_verify_appends = (
+            self._integrity_cache is not None
+            and cache_key[1] == self._integrity_cache[0][1]
+            and cache_key[0] - self._integrity_cache[0][0] == self._trusted_changes_since_integrity
+            and self._integrity_cache[1].ok
+        )
+        if can_verify_appends:
+            previous = self._integrity_cache[1]
+            events = self._verify_event_chain_from(previous.events.checked, previous.events.head_hash or GENESIS_HASH)
+            audit = self._verify_audit_chain_from(previous.audit.checked, previous.audit.head_hash or GENESIS_HASH)
+            collection_runs = self._verify_collection_run_chain_from(
+                previous.collection_runs.checked,
+                previous.collection_runs.head_hash or GENESIS_HASH,
+            )
+        else:
+            events = self.verify_event_chain()
+            audit = self.verify_audit_chain()
+            collection_runs = self.verify_collection_run_chain()
         if events.ok and audit.ok and collection_runs.ok:
             report = IntegrityReport(
                 ok=True,
@@ -672,6 +755,7 @@ class SQLiteStore:
                 ),
             )
             self._integrity_cache = (cache_key, report)
+            self._trusted_changes_since_integrity = 0
             return report
         issues: list[str] = []
         if not events.ok:
@@ -690,6 +774,7 @@ class SQLiteStore:
             summary="; ".join(issues),
         )
         self._integrity_cache = (cache_key, report)
+        self._trusted_changes_since_integrity = 0
         return report
 
     def require_integrity(self) -> None:

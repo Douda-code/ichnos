@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+import multiprocessing
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +11,17 @@ import pytest
 
 from ichnos.schema.event import Event
 from ichnos.store import SQLiteStore
+
+
+def _acquire_collection_lock_in_process(
+    db_path: str,
+    started: multiprocessing.synchronize.Event,
+    acquired: multiprocessing.synchronize.Event,
+) -> None:
+    with SQLiteStore(db_path) as store:
+        started.set()
+        with store.collection_lock():
+            acquired.set()
 
 
 def _ts(
@@ -238,26 +250,40 @@ def test_integrity_verification_cache_tracks_local_and_external_writes(tmp_path,
     db_path = tmp_path / "integrity-cache.db"
     store = SQLiteStore(str(db_path))
     calls = 0
+    incremental_starts: list[int] = []
     verify_event_chain = store.verify_event_chain
+    verify_event_chain_from = store._verify_event_chain_from
 
     def counted_verify():
         nonlocal calls
         calls += 1
         return verify_event_chain()
 
+    def counted_incremental(checked: int, previous_hash: str):
+        incremental_starts.append(checked)
+        return verify_event_chain_from(checked, previous_hash)
+
     monkeypatch.setattr(store, "verify_event_chain", counted_verify)
+    monkeypatch.setattr(store, "_verify_event_chain_from", counted_incremental)
     store.verify_integrity()
     store.verify_integrity()
     assert calls == 1
 
     store.add(_minimal("cache-event", _ts(2026, 8, 1)))
-    store.verify_integrity()
-    assert calls == 2
+    report = store.verify_integrity()
+    assert calls == 1
+    assert report.events.checked == 1
+    assert incremental_starts == [0, 0]
+
+    store.add(_minimal("cache-event-2", _ts(2026, 8, 1, micro=1)))
+    report = store.verify_integrity()
+    assert report.events.checked == 2
+    assert incremental_starts == [0, 0, 1]
 
     with sqlite3.connect(db_path) as external:
         external.execute("UPDATE events SET category = 'tampered' WHERE event_id = 'cache-event'")
     report = store.verify_integrity()
-    assert calls == 3
+    assert calls == 2
     assert not report.ok
     store.close()
 
@@ -293,3 +319,28 @@ def test_collection_lock_serializes_runs_for_the_same_database(tmp_path) -> None
         second.close()
 
     assert maximum_active == 1
+
+
+def test_collection_lock_serializes_separate_processes(tmp_path) -> None:
+    db_path = tmp_path / "process-run-lock.db"
+    started = multiprocessing.Event()
+    acquired = multiprocessing.Event()
+    process = multiprocessing.get_context("spawn").Process(
+        target=_acquire_collection_lock_in_process,
+        args=(str(db_path), started, acquired),
+    )
+
+    with SQLiteStore(str(db_path)) as store:
+        with store.collection_lock():
+            process.start()
+            assert started.wait(timeout=10)
+            assert not acquired.wait(timeout=0.25)
+
+    try:
+        assert acquired.wait(timeout=10)
+        process.join(timeout=10)
+        assert process.exitcode == 0
+    finally:
+        if process.is_alive():
+            process.terminate()
+            process.join(timeout=5)

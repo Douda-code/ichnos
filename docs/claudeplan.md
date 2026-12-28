@@ -1,6 +1,6 @@
 # Ichnos watcher plan
 
-Written 27 December 2026 against `master` at `7012159`. `planephase2.md` was not in the repository, so reconcile it with this plan (see "Before you start").
+Written 27 December 2026 against `master` at `7012159`. This is the active plan. `planphase2.md` is a separate proposal and is not a prerequisite; keep it deferred unless its recommendations are explicitly adopted.
 
 ## The goal
 
@@ -36,21 +36,19 @@ Notifier    runs as the normal user: log, daily summary, interrupt
 
 Keep the collector tiny, because it is the only part with elevated rights. Parsing text for display, the interface and any future AI stay outside it.
 
-## Before you start
+## Before Milestone 1
 
-- [ ] Add `planephase2.md` to the repo and list its items next to the milestones below.
-- [ ] Sort each planned protocol into **now** (needed for the first watcher), **later** or **drop**.
-- [ ] Add `pytest` and other dev tools to `pyproject.toml`, and a Windows CI job.
+- [ ] Add a Windows CI job.
 - [ ] Run `collect` and `run` on a real Windows PC, as admin and as a normal user. Write down what fails.
 
 ## Milestone 0: make the answers trustworthy
 
-- [ ] Coverage records what each query actually covered, even when it found nothing. Today it uses event timestamps, so healthy sources look incomplete.
-- [ ] One writer: a single-instance lock, `BEGIN IMMEDIATE` and a busy timeout.
-- [ ] Verify integrity once per command, then only new rows.
-- [ ] Keep every inventory change, including a return to an earlier state.
-- [ ] Launch Windows tools by full `System32` path.
-- [ ] `collect` returns a failure exit code when sources fail.
+- [x] Coverage records successful collection intervals separately from event timestamps, including empty results and failures.
+- [x] One writer: `BEGIN IMMEDIATE`, a busy timeout and a cross-process per-database collection lock are in place.
+- [x] Verify integrity once, then verify only trusted appended rows; unrecognized or external writes force a full verification.
+- [x] Keep every inventory change, including a return to an earlier state; service snapshot history has a running→stopped→running regression test.
+- [x] Launch Windows tools by full `System32` path, including Sysmon and Defender event queries.
+- [x] `collect` returns a failure exit code when any configured source fails, even if another source succeeds.
 
 **Done when:** each item has a test that failed before the fix, and a healthy PC reports covered sources.
 

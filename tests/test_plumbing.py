@@ -156,7 +156,7 @@ def test_cli_collect_prints_source_errors_and_continues(tmp_path: Path, capsys, 
     db_path = tmp_path / "collect.db"
     config_path = tmp_path / "config.toml"
     config_path.write_text('enabled_sources = ["sysmon", "defender"]\n', encoding="utf-8")
-    assert main(["collect", "--db", str(db_path), "--config", str(config_path)]) == 0
+    assert main(["collect", "--db", str(db_path), "--config", str(config_path)]) == 1
     output = capsys.readouterr().out
     assert "sysmon: error: access denied" in output
     assert "defender: inserted=2 duplicates=1 unsupported=0 malformed=0" in output

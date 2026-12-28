@@ -3,11 +3,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from unittest.mock import patch
 
-from ichnos.collectors.defender import parse_defender_xml
+from ichnos.collectors.defender import parse_defender_xml, read_defender_events
 from ichnos.collectors.sysmon import ReadResult
 from ichnos.ingest import IngestReport, ingest_defender
 from ichnos.schema.event import Event
 from ichnos.store.sqlite_store import SQLiteStore
+from ichnos.windows import system_tool_path
 
 _NS = 'xmlns="http://schemas.microsoft.com/win/2004/08/events/event"'
 
@@ -28,6 +29,14 @@ def _wrap(event_id: int, record_id: int, body: str) -> str:
 
 def _data(name: str, value: str) -> str:
     return f'    <Data Name="{name}">{value}</Data>'
+
+
+def test_read_defender_events_uses_system_tool_path() -> None:
+    with patch("ichnos.collectors.defender.subprocess.run") as run:
+        run.return_value = type("Process", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        read_defender_events()
+
+    assert run.call_args.args[0][0] == system_tool_path("wevtutil")
 
 
 def test_defender_event1116_parse_full_mapping() -> None:
