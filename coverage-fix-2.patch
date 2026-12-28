@@ -1,0 +1,88 @@
+diff --git a/src/ichnos/collectors/wfp.py b/src/ichnos/collectors/wfp.py
+index ec251fa..40d9e2b 100644
+--- a/src/ichnos/collectors/wfp.py
++++ b/src/ichnos/collectors/wfp.py
+@@ -434,6 +434,7 @@ def read_wfp_events(
+             events=[],
+             unsupported=0,
+             malformed=["Security: wevtutil timed out after 30 seconds"],
++            errors=["Security: wevtutil timed out after 30 seconds"],
+             audit_policy=audit_state,
+         )
+     except OSError as exc:
+@@ -441,6 +442,7 @@ def read_wfp_events(
+             events=[],
+             unsupported=0,
+             malformed=[f"Security: {str(exc).strip() or type(exc).__name__}"],
++            errors=[f"Security: {str(exc).strip() or type(exc).__name__}"],
+             audit_policy=audit_state,
+         )
+ 
+@@ -450,6 +452,7 @@ def read_wfp_events(
+             events=[],
+             unsupported=0,
+             malformed=[f"Security: {detail}"],
++            errors=[f"Security: {detail}"],
+             audit_policy=audit_state,
+         )
+ 
+diff --git a/src/ichnos/ingest.py b/src/ichnos/ingest.py
+index 14d304d..4081df4 100644
+--- a/src/ichnos/ingest.py
++++ b/src/ichnos/ingest.py
+@@ -476,8 +476,13 @@ def _ingest_all_locked(store: SQLiteStore, settings: Settings) -> dict[str, Inge
+             report = spec.ingest(store, settings)
+             completed_at = datetime.now(timezone.utc)
+             results[source] = report
+-            observed_start, observed_end = _observed_interval(
+-                report.source_metadata, started_at, report.newest_available
++            # A record that could not be read is a hole in what was observed.
++            observed_start, observed_end = (
++                (None, None)
++                if report.malformed_count
++                else _observed_interval(
++                    report.source_metadata, started_at, report.newest_available
++                )
+             )
+             store.record_collection_run(
+                 source=event_source,
+diff --git a/tests/test_observed_coverage.py b/tests/test_observed_coverage.py
+index d35f9a7..bb7bb82 100644
+--- a/tests/test_observed_coverage.py
++++ b/tests/test_observed_coverage.py
+@@ -1,11 +1,13 @@
+ """End-to-end: what a collection run is allowed to claim as covered."""
+ 
++import subprocess
+ from datetime import datetime, timedelta, timezone
+ 
+ import pytest
+ 
+ import ichnos.ingest as ingest
+ from ichnos.collectors.sysmon import ReadResult
++from ichnos.collectors.wfp import read_wfp_events
+ from ichnos.config import Settings
+ from ichnos.coverage import coverage_for_window
+ from ichnos.query.api import Query
+@@ -73,3 +75,21 @@ def test_recreated_log_restarts_from_its_first_record(tmp_path, monkeypatch):
+     _collect(tmp_path, monkeypatch, _retention(_ago(minutes=5)), None, seen)
+     assert seen[0] == 0
+     assert seen[-1] == 0
++
++
++def test_unreadable_record_is_not_covered(tmp_path, monkeypatch):
++    result = ReadResult([], 0, ["bad record"], {"limit_reached": False})
++    assert _collect(tmp_path, monkeypatch, _retention(_ago(days=30)), result).status != "covered"
++
++
++@pytest.mark.parametrize("failure", ["timeout", "denied"])
++def test_failed_network_query_is_recorded_as_failed(tmp_path, monkeypatch, failure):
++    def run(cmd, **_kwargs):
++        if "qe" not in cmd:
++            return subprocess.CompletedProcess(cmd, 0, "  Success and Failure", "")
++        if failure == "timeout":
++            raise subprocess.TimeoutExpired(cmd, 30)
++        return subprocess.CompletedProcess(cmd, 5, "", "Access is denied.")
++
++    result = read_wfp_events(opt_in=True, runner=run)
++    assert result.errors

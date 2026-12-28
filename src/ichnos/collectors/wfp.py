@@ -434,6 +434,7 @@ def read_wfp_events(
             events=[],
             unsupported=0,
             malformed=["Security: wevtutil timed out after 30 seconds"],
+            errors=["Security: wevtutil timed out after 30 seconds"],
             audit_policy=audit_state,
         )
     except OSError as exc:
@@ -441,6 +442,7 @@ def read_wfp_events(
             events=[],
             unsupported=0,
             malformed=[f"Security: {str(exc).strip() or type(exc).__name__}"],
+            errors=[f"Security: {str(exc).strip() or type(exc).__name__}"],
             audit_policy=audit_state,
         )
 
@@ -450,6 +452,7 @@ def read_wfp_events(
             events=[],
             unsupported=0,
             malformed=[f"Security: {detail}"],
+            errors=[f"Security: {detail}"],
             audit_policy=audit_state,
         )
 

@@ -476,8 +476,13 @@ def _ingest_all_locked(store: SQLiteStore, settings: Settings) -> dict[str, Inge
             report = spec.ingest(store, settings)
             completed_at = datetime.now(timezone.utc)
             results[source] = report
-            observed_start, observed_end = _observed_interval(
-                report.source_metadata, started_at, report.newest_available
+            # A record that could not be read is a hole in what was observed.
+            observed_start, observed_end = (
+                (None, None)
+                if report.malformed_count
+                else _observed_interval(
+                    report.source_metadata, started_at, report.newest_available
+                )
             )
             store.record_collection_run(
                 source=event_source,

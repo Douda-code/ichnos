@@ -1,11 +1,13 @@
 """End-to-end: what a collection run is allowed to claim as covered."""
 
+import subprocess
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 import ichnos.ingest as ingest
 from ichnos.collectors.sysmon import ReadResult
+from ichnos.collectors.wfp import read_wfp_events
 from ichnos.config import Settings
 from ichnos.coverage import coverage_for_window
 from ichnos.query.api import Query
@@ -73,3 +75,21 @@ def test_recreated_log_restarts_from_its_first_record(tmp_path, monkeypatch):
     _collect(tmp_path, monkeypatch, _retention(_ago(minutes=5)), None, seen)
     assert seen[0] == 0
     assert seen[-1] == 0
+
+
+def test_unreadable_record_is_not_covered(tmp_path, monkeypatch):
+    result = ReadResult([], 0, ["bad record"], {"limit_reached": False})
+    assert _collect(tmp_path, monkeypatch, _retention(_ago(days=30)), result).status != "covered"
+
+
+@pytest.mark.parametrize("failure", ["timeout", "denied"])
+def test_failed_network_query_is_recorded_as_failed(tmp_path, monkeypatch, failure):
+    def run(cmd, **_kwargs):
+        if "qe" not in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "  Success and Failure", "")
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 30)
+        return subprocess.CompletedProcess(cmd, 5, "", "Access is denied.")
+
+    result = read_wfp_events(opt_in=True, runner=run)
+    assert result.errors
