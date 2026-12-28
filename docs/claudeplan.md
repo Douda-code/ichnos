@@ -38,8 +38,12 @@ Keep the collector tiny, because it is the only part with elevated rights. Parsi
 
 ## Before Milestone 1
 
-- [ ] Add a Windows CI job.
-- [ ] Run `collect` and `run` on a real Windows PC, as admin and as a normal user. Write down what fails.
+- [x] Add a Windows CI job (`.github/workflows/windows-tests.yml`). The full suite also passes locally on Windows.
+- [ ] Validate `collect` and `run` in the Windows VM, as admin and as a normal user. Do not run these host-collection checks on the development machine. Record the VM configuration, privilege level, output, and failures here before starting Milestone 1.
+
+**VM validation status:** partial results recorded below; no host collection was run on the development machine. Repeat and record the runs with privilege state, Windows build, and exit codes confirmed before Milestone 1.
+
+**VM test notes (28 December 2026):** On Windows with Python 3.12.10, `py -m pytest -q` passed (288 tests). PowerShell activation was blocked by execution policy; subsequent commands used the `py` launcher and globally installed package rather than the created `.venv`. README setup now documents direct `.venv` executable use, which avoids changing execution policy. In the first collection session, Sysmon, Security, and log-clear queries reported access denied while Defender, PowerShell, System, download tags, services, and tasks returned records. `run` and `status` reported incomplete coverage. In the later session, Sysmon and Security queries returned records, but Sysmon reached the 5,000-event limit and coverage remained partial; `run` still reported incomplete coverage and no primary findings. The session elevation state, Windows edition/build, and command exit codes were not captured, so validation as both explicitly confirmed privilege levels is still outstanding. The pasted `run` output also said “Confirmed in this window” despite “No primary findings recorded”; investigate this wording before relying on the summary.
 
 ## Milestone 0: make the answers trustworthy
 

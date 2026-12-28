@@ -323,9 +323,10 @@ def test_collection_lock_serializes_runs_for_the_same_database(tmp_path) -> None
 
 def test_collection_lock_serializes_separate_processes(tmp_path) -> None:
     db_path = tmp_path / "process-run-lock.db"
-    started = multiprocessing.Event()
-    acquired = multiprocessing.Event()
-    process = multiprocessing.get_context("spawn").Process(
+    context = multiprocessing.get_context("spawn")
+    started = context.Event()
+    acquired = context.Event()
+    process = context.Process(
         target=_acquire_collection_lock_in_process,
         args=(str(db_path), started, acquired),
     )

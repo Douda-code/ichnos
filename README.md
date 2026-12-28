@@ -9,30 +9,31 @@ Ichnos is a small Python package for storing and querying event records in SQLit
 
 ## Setup
 
-From the project root, create and activate a virtual environment if you want an isolated environment:
+From the project root, create an isolated environment. On Windows, activation may be blocked by PowerShell's execution policy; activation is optional, so invoke the environment's Python directly:
 
-```bash
-python -m venv .venv
-.venv\Scripts\activate
+```powershell
+py -3.12 -m venv .venv
 ```
 
-Then install the project in editable mode:
+Install the package and test dependencies without activating the environment:
 
-```bash
-python -m pip install -e .
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
-For development and tests, install the optional test dependency:
+Run tests the same way:
 
-```bash
-python -m pip install -e ".[dev]"
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
-## Run tests
+The installed CLI can also be run without activation:
 
-```bash
-python -m pytest -q
+```powershell
+.\.venv\Scripts\ichnos.exe --help
 ```
+
+Using `py` to create the environment and its explicit executable paths avoids reliance on the Microsoft Store `python` alias or PowerShell script activation policy.
 
 ## Example usage
 

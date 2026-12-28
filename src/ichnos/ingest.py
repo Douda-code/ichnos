@@ -68,22 +68,78 @@ def _saved_bookmarks(store: SQLiteStore, source: str) -> dict[str, int]:
     return bookmarks
 
 
+def _retention_items(retention: object) -> dict[str, dict]:
+    records = retention if isinstance(retention, list) else [retention]
+    return {
+        item["channel"]: item
+        for item in records
+        if isinstance(item, dict) and item.get("channel") in _retained_record_ids(item)
+    }
+
+
+def _log_was_reset(store: SQLiteStore, source: str, current: dict) -> bool:
+    """True when record numbering restarted since the last known retention state."""
+    for run in store.collection_runs(source, limit=500):
+        metadata = run.get("source_metadata")
+        if not isinstance(metadata, dict):
+            continue
+        previous = _retention_items(metadata.get("retention")).get(current["channel"])
+        if previous is None:
+            continue
+        old_id, new_id = previous["oldest_record_id"], current["oldest_record_id"]
+        return new_id < old_id or (
+            new_id == old_id
+            and previous.get("oldest_timestamp") != current.get("oldest_timestamp")
+        )
+    return False
+
+
+def _observed_interval(
+    metadata: dict[str, object],
+    queried_at: datetime,
+    newest_read: datetime | None,
+) -> tuple[datetime | None, datetime | None]:
+    """Time range an event-log read accounts for, or (None, None) if unprovable.
+
+    Reads run oldest-first from a bookmark, so a complete read accounts for
+    everything from the oldest retained record up to the moment of the query.
+    A truncated read only reaches the newest record it returned.
+    """
+    retention = metadata.get("retention")
+    records = retention if isinstance(retention, list) else [retention]
+    floors: list[datetime] = []
+    for item in records:
+        if not isinstance(item, dict) or item.get("status") != "known":
+            return None, None
+        try:
+            floor = datetime.fromisoformat(str(item.get("oldest_timestamp")).replace("Z", "+00:00"))
+        except ValueError:
+            return None, None
+        if floor.tzinfo is None:
+            return None, None
+        floors.append(floor)
+    if not floors:
+        return None, None
+    end = queried_at
+    if metadata.get("limit_reached"):
+        # With several channels, one newest timestamp cannot say how far each got.
+        if len(floors) > 1 or newest_read is None:
+            return None, None
+        end = min(newest_read, queried_at)
+    start = max(floors)
+    return (start, end) if start <= end else (None, None)
+
+
 def _resume_bookmark(
     store: SQLiteStore,
     source: str,
     channel: str,
     current_retention: object,
 ) -> int:
-    current_oldest = _retained_record_ids(current_retention).get(channel)
-    saved_bookmark = _saved_bookmarks(store, source).get(channel, 0)
-    previous_oldest = _saved_retained_ids(store, source).get(channel)
-    if (
-        current_oldest is not None
-        and previous_oldest is not None
-        and current_oldest < previous_oldest
-    ):
-        return max(0, current_oldest - 1)
-    return saved_bookmark
+    current = _retention_items(current_retention).get(channel)
+    if current is not None and _log_was_reset(store, source, current):
+        return max(0, current["oldest_record_id"] - 1)
+    return _saved_bookmarks(store, source).get(channel, 0)
 
 
 def _retained_record_ids(retention: object) -> dict[str, int]:
@@ -105,29 +161,15 @@ def _retained_record_ids(retention: object) -> dict[str, int]:
     return retained
 
 
-def _saved_retained_ids(store: SQLiteStore, source: str) -> dict[str, int]:
-    retained: dict[str, int] = {}
-    for run in store.collection_runs(source, limit=500):
-        metadata = run.get("source_metadata")
-        values = _retained_record_ids(
-            metadata.get("retention") if isinstance(metadata, dict) else None
-        )
-        for channel, record_id in values.items():
-            retained.setdefault(channel, record_id)
-    return retained
-
-
 def _merge_bookmarks(
     store: SQLiteStore,
     source: str,
     metadata: dict[str, object],
 ) -> dict[str, object]:
     bookmarks = _saved_bookmarks(store, source)
-    previous_retention = _saved_retained_ids(store, source)
-    for channel, current_oldest in _retained_record_ids(metadata.get("retention")).items():
-        previous_oldest = previous_retention.get(channel)
-        if previous_oldest is not None and current_oldest < previous_oldest:
-            bookmarks[channel] = max(0, current_oldest - 1)
+    for channel, current in _retention_items(metadata.get("retention")).items():
+        if _log_was_reset(store, source, current):
+            bookmarks[channel] = max(0, current["oldest_record_id"] - 1)
     observed = metadata.get("bookmarks")
     if isinstance(observed, dict):
         for channel, record_id in observed.items():
@@ -389,7 +431,10 @@ def ingest_wfp(store: SQLiteStore, max_events: int = 500, *, opt_in: bool = Fals
             {
                 "retention": retention,
                 "bookmarks": result.bookmarks,
-                "limit_reached": len(result.events) >= max_events,
+                "limit_reached": (
+                    len(result.events) + result.unsupported + len(result.malformed)
+                    >= max_events
+                ),
             },
         ),
     )
@@ -431,6 +476,9 @@ def _ingest_all_locked(store: SQLiteStore, settings: Settings) -> dict[str, Inge
             report = spec.ingest(store, settings)
             completed_at = datetime.now(timezone.utc)
             results[source] = report
+            observed_start, observed_end = _observed_interval(
+                report.source_metadata, started_at, report.newest_available
+            )
             store.record_collection_run(
                 source=event_source,
                 collected_at=started_at,
@@ -442,8 +490,8 @@ def _ingest_all_locked(store: SQLiteStore, settings: Settings) -> dict[str, Inge
                 errors=report.errors,
                 started_at=started_at,
                 completed_at=completed_at,
-                recording_start=report.recording_start or started_at,
-                recording_end=report.recording_end or completed_at,
+                recording_start=report.recording_start or observed_start,
+                recording_end=report.recording_end or observed_end,
                 status="failed" if report.errors else "success",
                 source_metadata=report.source_metadata,
             )

@@ -13,8 +13,11 @@ src/ichnos/integrity.py
 src/ichnos/live.py
 src/ichnos/offline_bundle.py
 src/ichnos/offline_ingest.py
+src/ichnos/protocol.py
+src/ichnos/reference_data.py
 src/ichnos/sanitize.py
 src/ichnos/targeted.py
+src/ichnos/windows.py
 src/ichnos.egg-info/PKG-INFO
 src/ichnos.egg-info/SOURCES.txt
 src/ichnos.egg-info/dependency_links.txt
@@ -54,6 +57,7 @@ src/ichnos/tools/registry.py
 src/ichnos/tools/runner.py
 src/ichnos/tools/spec.py
 tests/test_ai.py
+tests/test_collection_cursors.py
 tests/test_correlation.py
 tests/test_coverage.py
 tests/test_defender_collector.py
@@ -63,10 +67,12 @@ tests/test_findings.py
 tests/test_ingest.py
 tests/test_integrity_tamper.py
 tests/test_live.py
+tests/test_observed_coverage.py
 tests/test_phase2b.py
 tests/test_phase2c.py
 tests/test_playbook.py
 tests/test_plumbing.py
+tests/test_protocol.py
 tests/test_query.py
 tests/test_sanitize.py
 tests/test_scenarios.py
@@ -77,5 +83,6 @@ tests/test_sysmon_collector.py
 tests/test_targeted.py
 tests/test_tools.py
 tests/test_wfp_collector.py
+tests/test_windows_paths.py
 tests/test_windows_telemetry.py
 tests/test_winlog_collector.py
