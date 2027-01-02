@@ -21,6 +21,17 @@ def _event_record_id(xml: str) -> int | None:
         return None
 
 
+def _event_record_timestamp(xml: str) -> datetime | None:
+    try:
+        root = ET.fromstring(xml)
+        system = root.find(f"{_T}System")
+        time_node = system.find(f"{_T}TimeCreated") if system is not None else None
+        system_time = time_node.get("SystemTime") if time_node is not None else None
+        return _parse_defender_system_time(system_time) if system_time else None
+    except (ET.ParseError, TypeError, ValueError):
+        return None
+
+
 def _event_record_bookmark(chunks: list[str]) -> int | None:
     record_ids = [value for chunk in chunks if (value := _event_record_id(chunk)) is not None]
     return max(record_ids, default=None)

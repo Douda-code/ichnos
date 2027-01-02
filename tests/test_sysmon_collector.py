@@ -720,6 +720,7 @@ def test_sysmon_reader_uses_forward_record_bookmark_and_reports_truncation() -> 
         "Microsoft-Windows-Sysmon/Operational": 42,
     }
     assert result.metadata["limit_reached"] is True
+    assert result.metadata["read_through"] == "2026-10-22T20:42:04.921000+00:00"
 
 
 def test_unknown_process_image_normalized_to_none() -> None:

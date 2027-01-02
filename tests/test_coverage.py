@@ -163,7 +163,7 @@ def test_coverage_marks_restart_queue_drop_and_sysmon_clear_partial() -> None:
     assert any("cleared" in reason and "2026-10-20T12:00:30" in reason for reason in cleared.reasons)
 
 
-def test_unrelated_clear_does_not_affect_sysmon_but_rule_filters_stay_partial() -> None:
+def test_unrelated_clear_does_not_affect_covered_sysmon_rule_scope() -> None:
     unrelated = _event(
         "clear-app", "windows_eventlog", "log_cleared", BASE,
         {"cleared_channel": "Application"},
@@ -172,7 +172,9 @@ def test_unrelated_clear_does_not_affect_sysmon_but_rule_filters_stay_partial() 
         _sysmon_brackets() + [unrelated],
         runs=[("sysmon", BASE - timedelta(hours=1), BASE + timedelta(hours=1), "success")],
     )
-    assert _source(report, "sysmon").status == "partial"
+    result = _source(report, "sysmon")
+    assert result.status == "covered"
+    assert any("rule filters remain conditional" in reason for reason in result.reasons)
 
 
 def test_caveats_include_only_noncovered_sources_and_always_include_category_notes() -> None:
@@ -198,7 +200,7 @@ def test_caveats_include_only_noncovered_sources_and_always_include_category_not
     assert all(note in caveats for note in report.category_notes)
 
 
-def test_sysmon_rule_summary_does_not_claim_fully_covered() -> None:
+def test_known_sysmon_rule_scope_can_be_covered_after_complete_read() -> None:
     events = [
         _event("old", "sysmon", "process_create", BASE - timedelta(hours=1)),
         _event("new", "sysmon", "process_create", BASE + timedelta(hours=1)),
@@ -207,7 +209,7 @@ def test_sysmon_rule_summary_does_not_claim_fully_covered() -> None:
         events,
         runs=[("sysmon", BASE - timedelta(hours=1), BASE + timedelta(hours=1), "success")],
     )
-    assert _source(report, "sysmon").status == "partial"
+    assert _source(report, "sysmon").status == "covered"
     assert any("rule filters remain conditional" in reason for reason in _source(report, "sysmon").reasons)
     assert _source(report, "sysmon").events_in_window == 0
     assert _source(report, "sysmon").successful_runs == 1
@@ -313,6 +315,42 @@ def test_known_empty_event_log_is_not_partial_only_for_lack_of_records() -> None
     assert source.events_in_window == 0
     assert source.status == "covered"
     assert any("found no retained records" in reason for reason in source.reasons)
+
+
+def test_unknown_security_audit_policy_prevents_covered_status() -> None:
+    start = BASE
+    end = BASE + timedelta(minutes=1)
+    with SQLiteStore(":memory:") as store:
+        store.record_collection_run(
+            source="windows_security",
+            collected_at=start,
+            started_at=start,
+            completed_at=end,
+            oldest_available=start - timedelta(days=1),
+            newest_available=None,
+            recording_start=start,
+            recording_end=end,
+            config_hash=None,
+            inserted=0,
+            duplicates=0,
+            source_metadata={
+                "retention": {
+                    "channel": "Security",
+                    "status": "known",
+                    "oldest_record_id": 1,
+                    "oldest_timestamp": (start - timedelta(days=1)).isoformat(),
+                },
+                "audit_policy": {},
+                "event_policy": {"4624": "Logon"},
+                "command_line_audit_policy": {"status": "unknown"},
+            },
+        )
+        report = coverage_for_window(Query(store), start, end)
+
+    source = _source(report, "windows_security")
+    assert source.status == "partial"
+    assert any("audit-policy coverage is disabled or unknown" in reason for reason in source.reasons)
+    assert any("command-line inclusion policy is disabled or unknown" in reason for reason in source.reasons)
 
 
 def test_failed_collection_run_and_silent_interval_gap_are_not_covered() -> None:

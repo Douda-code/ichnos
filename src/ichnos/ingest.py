@@ -97,13 +97,13 @@ def _log_was_reset(store: SQLiteStore, source: str, current: dict) -> bool:
 def _observed_interval(
     metadata: dict[str, object],
     queried_at: datetime,
-    newest_read: datetime | None,
 ) -> tuple[datetime | None, datetime | None]:
     """Time range an event-log read accounts for, or (None, None) if unprovable.
 
-    Reads run oldest-first from a bookmark, so a complete read accounts for
-    everything from the oldest retained record up to the moment of the query.
-    A truncated read only reaches the newest record it returned.
+    Reads run oldest-first from per-channel bookmarks, so a complete read accounts
+    from the oldest retained record up to the query time. A truncated read is
+    bounded by the timestamp of its last successfully processed record, never by
+    the timestamps of matching events.
     """
     retention = metadata.get("retention")
     records = retention if isinstance(retention, list) else [retention]
@@ -122,12 +122,45 @@ def _observed_interval(
         return None, None
     end = queried_at
     if metadata.get("limit_reached"):
-        # With several channels, one newest timestamp cannot say how far each got.
-        if len(floors) > 1 or newest_read is None:
-            return None, None
-        end = min(newest_read, queried_at)
+        channel_limits = metadata.get("channel_limits")
+        if len(floors) > 1:
+            if not isinstance(channel_limits, dict):
+                return None, None
+            channel_read_through = metadata.get("channel_read_through")
+            if not isinstance(channel_read_through, dict):
+                return None, None
+            channel_ends: list[datetime] = []
+            for item in records:
+                if not isinstance(item, dict) or not isinstance(item.get("channel"), str):
+                    return None, None
+                channel = item["channel"]
+                if channel_limits.get(channel) is True:
+                    timestamp = _parse_read_through(channel_read_through.get(channel))
+                    if timestamp is None:
+                        return None, None
+                    channel_ends.append(min(timestamp, queried_at))
+                elif channel_limits.get(channel) is False:
+                    channel_ends.append(queried_at)
+                else:
+                    return None, None
+            end = min(channel_ends)
+        else:
+            read_through = _parse_read_through(metadata.get("read_through"))
+            if read_through is None:
+                return None, None
+            end = min(read_through, queried_at)
     start = max(floors)
     return (start, end) if start <= end else (None, None)
+
+
+def _parse_read_through(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
 
 
 def _resume_bookmark(
@@ -479,11 +512,23 @@ def _ingest_all_locked(store: SQLiteStore, settings: Settings) -> dict[str, Inge
             # A record that could not be read is a hole in what was observed.
             observed_start, observed_end = (
                 (None, None)
-                if report.malformed_count
-                else _observed_interval(
-                    report.source_metadata, started_at, report.newest_available
-                )
+                if report.errors or report.malformed_count or report.unsupported
+                else _observed_interval(report.source_metadata, started_at)
             )
+            run_metadata = {
+                **report.source_metadata,
+                "collection_diagnostics": {
+                    "unsupported_records": report.unsupported,
+                    "malformed_records": report.malformed_count,
+                    "limit_reached": report.source_metadata.get("limit_reached") is True,
+                    "event_limit": report.source_metadata.get(
+                        "event_limit", report.source_metadata.get("event_limit_per_channel")
+                    ),
+                    "queried_record_count": report.source_metadata.get("queried_record_count"),
+                    "channel_record_counts": report.source_metadata.get("channel_record_counts"),
+                    "errors": list(report.errors),
+                },
+            }
             store.record_collection_run(
                 source=event_source,
                 collected_at=started_at,
@@ -497,8 +542,12 @@ def _ingest_all_locked(store: SQLiteStore, settings: Settings) -> dict[str, Inge
                 completed_at=completed_at,
                 recording_start=report.recording_start or observed_start,
                 recording_end=report.recording_end or observed_end,
-                status="failed" if report.errors else "success",
-                source_metadata=report.source_metadata,
+                status=(
+                    "failed"
+                    if report.errors or report.unsupported or report.malformed_count
+                    else "success"
+                ),
+                source_metadata=run_metadata,
             )
         except Exception as exc:
             err = str(exc) or type(exc).__name__

@@ -13,6 +13,7 @@ from ichnos.protocol import (
     MAX_PROTOCOL_HOURS,
     PROTOCOLS,
     _compare_snapshots,
+    _coverage_summary,
     run_regular_protocol,
 )
 from ichnos.reference_data import load_reference_data
@@ -626,8 +627,38 @@ def test_undercovered_next_identifies_collection_failure() -> None:
 
     assert "Result: Possible but undercovered" in rendered
     assert "Coverage: incomplete" in rendered
-    assert "Sysmon" not in rendered
-    assert "Security" not in rendered
+    assert "Sysmon: Latest protocol collection failed" in rendered
+    assert "access denied" in rendered
+    assert "Confirmed in this window" not in rendered
     assert "Missing evidence:" not in rendered
     assert "Next: Restore relevant source coverage before drawing conclusions." in rendered
+
+
+def test_run_json_coverage_includes_collection_diagnostics() -> None:
+    report = IngestReport(
+        0,
+        0,
+        2,
+        1,
+        ["malformed"],
+        errors=["Access is denied."],
+        source_metadata={
+            "limit_reached": True,
+            "event_limit": 5000,
+            "queried_record_count": 5000,
+            "retention": {"channel": "Security", "status": "unknown"},
+        },
+    )
+    source = _coverage_summary("windows_security", None, report, enabled=True)
+
+    assert source["diagnostics"] == {
+        "limit_reached": True,
+        "event_limit": 5000,
+        "queried_record_count": 5000,
+        "channel_record_counts": None,
+        "unsupported_records": 2,
+        "malformed_records": 1,
+        "errors": ["Access is denied."],
+        "retention": {"channel": "Security", "status": "unknown"},
+    }
 

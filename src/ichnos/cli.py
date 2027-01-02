@@ -431,9 +431,10 @@ def _coverage_summary_line(
     findings: Sequence[Finding],
     partial: bool,
 ) -> str:
+    source_items = {str(item.get("source")): item for item in source_coverage}
     source_status = {
-        str(item.get("source")): str(item.get("status", "unknown"))
-        for item in source_coverage
+        source: str(item.get("status", "unknown"))
+        for source, item in source_items.items()
     }
     relevant_sources = dict.fromkeys(
         source
@@ -450,12 +451,66 @@ def _coverage_summary_line(
         labels = gaps[:3]
         if len(gaps) > len(labels):
             labels.append("other relevant sources incomplete")
-        return "Coverage: " + "; ".join(labels)
+        line = "Coverage: " + "; ".join(labels)
+        causes = [
+            f"{_coverage_source_name(source)}: {reason}"
+            for source in relevant_sources
+            if source_status.get(source) != "covered"
+            and (reason := _coverage_reason(source_items.get(source))) is not None
+        ]
+        if causes:
+            line += " | Cause: " + "; ".join(causes[:2])
+        return line
     if findings:
         return "Coverage: main finding sources covered"
     if partial:
-        return "Coverage: incomplete"
+        incomplete = [
+            item for item in source_coverage
+            if item.get("enabled") is True and item.get("status") != "covered"
+        ]
+        causes = [
+            f"{_coverage_source_name(item.get('source'))}: {reason}"
+            for item in incomplete[:2]
+            if (reason := _coverage_reason(item)) is not None
+        ]
+        return "Coverage: incomplete" + (" | " + "; ".join(causes) if causes else "")
     return "Coverage: complete"
+
+
+def _coverage_reason(item: dict[str, object] | None) -> str | None:
+    if item is None:
+        return None
+    reasons = item.get("reasons")
+    if not isinstance(reasons, (list, tuple)):
+        return None
+    useful = [
+        str(reason)
+        for reason in reasons
+        if isinstance(reason, str)
+        and not reason.startswith("Successful ")
+        and not reason.startswith("No successful collection run")
+        and not reason.startswith("Stored ")
+    ]
+    cause = next(
+        (
+            value for value in useful
+            if value.startswith("Collection error:")
+            or "event limit" in value
+            or "audit-policy" in value
+            or "policy is disabled or unknown" in value
+            or "unsupported record" in value
+            or "malformed record" in value
+        ),
+        None,
+    )
+    reason = cause or (useful[0] if useful else next(
+        (str(value) for value in reasons if isinstance(value, str)),
+        None,
+    ))
+    if reason is None:
+        return None
+    cleaned = _clean(reason)
+    return cleaned if len(cleaned) <= 220 else cleaned[:217].rstrip() + "..."
 
 
 def _result_state(result: ProtocolResult, has_findings: bool) -> str:

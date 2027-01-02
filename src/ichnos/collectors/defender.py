@@ -139,7 +139,11 @@ def read_defender_events(
     encoding: str = "mbcs",
     after_record_id: int = 0,
 ) -> ReadResult:
-    from ichnos.collectors.eventlog import _event_record_id, _record_id_filter
+    from ichnos.collectors.eventlog import (
+        _event_record_id,
+        _event_record_timestamp,
+        _record_id_filter,
+    )
 
     try:
         proc = subprocess.run(
@@ -170,6 +174,7 @@ def read_defender_events(
     malformed: list[str] = []
     chunks = _split_event_xml(proc.stdout)
     bookmark = after_record_id
+    read_through: datetime | None = None
     for chunk in chunks:
         record_id = _event_record_id(chunk)
         try:
@@ -179,6 +184,7 @@ def read_defender_events(
             break
         if record_id is not None:
             bookmark = record_id
+        read_through = _event_record_timestamp(chunk) or read_through
         if parsed is None:
             unsupported += 1
             continue
@@ -191,6 +197,7 @@ def read_defender_events(
             "queried_record_count": len(chunks),
             "event_limit": max_events,
             "limit_reached": len(chunks) >= max_events,
+            "read_through": read_through.isoformat() if read_through else None,
             "bookmarks": (
                 {"Microsoft-Windows-Windows Defender/Operational": bookmark}
                 if bookmark > after_record_id

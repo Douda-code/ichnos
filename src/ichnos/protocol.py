@@ -656,6 +656,7 @@ def _coverage_summary(
     *,
     enabled: bool,
 ) -> dict[str, object]:
+    diagnostics: dict[str, object] = {}
     if coverage is None:
         status = "unknown"
         reasons = ["No matching coverage record is available for the configured source."]
@@ -670,6 +671,19 @@ def _coverage_summary(
         reasons.append(f"Latest protocol collection failed: {collection_result}")
         status = "unknown" if status == "covered" else status
     elif isinstance(collection_result, IngestReport):
+        metadata = collection_result.source_metadata
+        diagnostics = {
+            "limit_reached": metadata.get("limit_reached") is True,
+            "event_limit": metadata.get(
+                "event_limit", metadata.get("event_limit_per_channel")
+            ),
+            "queried_record_count": metadata.get("queried_record_count"),
+            "channel_record_counts": metadata.get("channel_record_counts"),
+            "unsupported_records": collection_result.unsupported,
+            "malformed_records": collection_result.malformed_count,
+            "errors": list(collection_result.errors),
+            "retention": metadata.get("retention"),
+        }
         if collection_result.errors:
             reasons.append("Latest protocol collection reported errors: " + "; ".join(collection_result.errors))
             if status == "covered":
@@ -690,6 +704,7 @@ def _coverage_summary(
         "events_in_window": count,
         "config_hash": config_hash,
         "reasons": tuple(dict.fromkeys(reasons)),
+        "diagnostics": diagnostics,
     }
 
 

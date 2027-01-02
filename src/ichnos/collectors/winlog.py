@@ -6,7 +6,11 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
 from ichnos.collectors.defender import _parse_defender_system_time
-from ichnos.collectors.eventlog import _event_record_id, _record_id_filter
+from ichnos.collectors.eventlog import (
+    _event_record_id,
+    _event_record_timestamp,
+    _record_id_filter,
+)
 from ichnos.collectors.sysmon import ReadResult, _require, _split_event_xml
 from ichnos.sanitize import bound_raw_evidence, clean_text
 from ichnos.schema.event import Event
@@ -110,6 +114,8 @@ def read_winlog_events(
     channel_counts: dict[str, int] = {}
     channel_errors: list[str] = []
     observed_bookmarks: dict[str, int] = {}
+    channel_read_through: dict[str, str] = {}
+    channel_limits: dict[str, bool] = {}
     bookmarks = bookmarks or {}
     for channel, event_id in _CHANNELS:
         args = [
@@ -153,7 +159,9 @@ def read_winlog_events(
 
         chunks = _split_event_xml(proc.stdout)
         channel_counts[channel] = len(chunks)
+        channel_limits[channel] = len(chunks) >= max_events
         bookmark = bookmarks.get(channel, 0)
+        read_through: datetime | None = None
         for chunk in chunks:
             record_id = _event_record_id(chunk)
             try:
@@ -163,12 +171,15 @@ def read_winlog_events(
                 break
             if record_id is not None:
                 bookmark = record_id
+            read_through = _event_record_timestamp(chunk) or read_through
             if parsed is None:
                 unsupported += 1
                 continue
             events.append(parsed)
         if bookmark > bookmarks.get(channel, 0):
             observed_bookmarks[channel] = bookmark
+        if read_through is not None:
+            channel_read_through[channel] = read_through.isoformat()
     return ReadResult(
         events=events,
         unsupported=unsupported,
@@ -177,6 +188,8 @@ def read_winlog_events(
             "channel_record_counts": channel_counts,
             "event_limit_per_channel": max_events,
             "limit_reached": any(count >= max_events for count in channel_counts.values()),
+            "channel_limits": channel_limits,
+            "channel_read_through": channel_read_through,
             "channel_errors": channel_errors,
             "bookmarks": observed_bookmarks,
         },

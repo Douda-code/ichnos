@@ -187,6 +187,11 @@ def coverage_for_window(
 
         if failed:
             reasons.append(f"{len(failed)} failed {source} collection run(s) are recorded.")
+            for run in failed:
+                errors = run.get("errors")
+                if isinstance(errors, list):
+                    for error in errors[:3]:
+                        reasons.append(f"Collection error: {str(error)[:200]}")
         if failed_run_near_window and status == "covered":
             status = "partial"
             reasons.append(f"A failed {source} collection run occurred in or near the requested window.")
@@ -201,8 +206,31 @@ def coverage_for_window(
 
         if source in _EVENT_LOG_SOURCES:
             if isinstance(latest_metadata, dict) and latest_metadata.get("limit_reached") is True:
-                reasons.append("The collector reached its configured event limit; older matching records may be omitted.")
-                if status != "unknown":
+                reasons.append(
+                    "The collector reached its configured event limit; older matching records may be omitted. "
+                    "Run `ichnos run` again to continue from saved per-channel bookmarks, and repeat until "
+                    "the limit is no longer reached."
+                )
+                status = "partial"
+            diagnostics = (
+                latest_metadata.get("collection_diagnostics")
+                if isinstance(latest_metadata, dict)
+                else None
+            )
+            if isinstance(diagnostics, dict):
+                unsupported = diagnostics.get("unsupported_records", 0)
+                malformed = diagnostics.get("malformed_records", 0)
+                if isinstance(unsupported, int) and unsupported > 0:
+                    reasons.append(
+                        f"The latest collection skipped {unsupported} unsupported record(s); "
+                        "the parser could not account for their contents."
+                    )
+                    status = "partial"
+                if isinstance(malformed, int) and malformed > 0:
+                    reasons.append(
+                        f"The latest collection encountered {malformed} malformed record(s); "
+                        "the affected source interval is not treated as complete."
+                    )
                     status = "partial"
             retention = latest_metadata.get("retention") if isinstance(latest_metadata, dict) else None
             retention_records = retention if isinstance(retention, list) else [retention]
@@ -262,6 +290,13 @@ def coverage_for_window(
                     )
                     if status == "covered":
                         status = "partial"
+            else:
+                reasons.append(
+                    "Security audit-policy state is unknown; queried records do not prove "
+                    "that all relevant event classes were being logged."
+                )
+                if status == "covered":
+                    status = "partial"
             command_line_policy = latest_metadata.get("command_line_audit_policy")
             if not isinstance(command_line_policy, dict) or command_line_policy.get("enabled") is not True:
                 reasons.append("Security 4688 command-line inclusion policy is disabled or unknown; process records may omit command text.")
@@ -287,13 +322,18 @@ def coverage_for_window(
                     status = "partial"
             else:
                 coverage_summary = config["rule_coverage"]
-                groups = coverage_summary.get("groups", {})
                 known = coverage_summary.get("known_event_ids", [])
                 unknown = coverage_summary.get("unknown_rule_groups", [])
+                known_count = len(known) if isinstance(known, (list, tuple)) else 0
+                unknown_count = len(unknown) if isinstance(unknown, (list, tuple)) else 0
                 reasons.append(
-                    f"Sysmon config hash identifies a configuration, while {len(known)} event IDs have known rule-group mappings and {len(unknown)} groups are unmapped; rule filters remain conditional."
+                    f"Sysmon config hash identifies a configuration, while {known_count} event IDs have known rule-group mappings and {unknown_count} groups are unmapped; rule filters remain conditional."
                 )
-                if status == "covered":
+                if status == "covered" and (
+                    known_count == 0
+                    or not isinstance(unknown, (list, tuple))
+                    or unknown_count > 0
+                ):
                     status = "partial"
 
         if source == "sysmon" and status == "covered" and interests:
